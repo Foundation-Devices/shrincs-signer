@@ -179,6 +179,18 @@ This local-file benchmark is not a production rollback-resistant signer. An old
 filesystem backup can restore old state, and this app intentionally exposes a
 manual state-reuse control.
 
+## Lean verification
+
+The [proof guide](proofs/README.md) maps the SHA-256 and SHRINCS code to
+machine-checked theorems. It covers signing and verification on both paths,
+exact signature bytes, cache consistency, and state reservation. The
+[verification workflow](.github/workflows/proofs.yml) also checks the
+scalar Rust translation and the two Thumb/NEON functions, then compares
+the Rust signer with executable Lean on synthetic inputs.
+
+The proofs cover functional models. The guide lists the trusted translation
+steps, storage assumptions, and limits on hardware and security claims.
+
 ## Validation
 
 The cryptographic and persistence tests compile independently of the SDK, using

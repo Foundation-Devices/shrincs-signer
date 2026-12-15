@@ -20,3 +20,13 @@ The separately installed Foundation SDK supplies the UI, system services,
 filesystem APIs, target compiler and simulator. It and the Cargo dependencies
 retain their own licenses. See the corresponding SDK distribution and package
 sources for those licenses.
+
+## Verification tools
+
+The separate [Lean project](proofs/README.md) fetches
+[lean-SHRINCS](https://github.com/bitccoli/lean-SHRINCS/tree/82ad6d159ac51a0f2dd05a606b1d7d77a350ded6)
+under MIT and
+[fips-180-4-lean](https://github.com/remix7531/fips-180-4-lean/tree/f30e5e23f296e4fe41fa63a0d75cf0c447ec1b36)
+under LGPL-3.0-or-later. Each dependency retains its license and third-party
+notices. The ARM checks use Capstone, pyelftools and Unicorn. These tools
+and proof dependencies are separate from the device build.

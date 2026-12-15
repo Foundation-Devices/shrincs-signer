@@ -1,5 +1,43 @@
 # Validation record
 
+## 2026-12-15 Lean and release validation
+
+The [proof project](proofs/README.md) applies to the four [recorded source
+files](proofs/reviewed.sha256) from `46b75f01579013c535bd0bd5a682c0b028aae25e`.
+The proof changes leave the executable code unchanged.
+
+- Lean 4.36.0 checked the pinned SHA-256 equivalence and SHRINCS libraries
+  and 20 local proof modules. The axiom audit allows only the three standard
+  foundational axioms, including for private helper proofs. The upstream
+  SHA-256 runner passed 459 checks across its specification and implementation.
+- The Rust scalar and AArch64 NEON backends passed all 1,354 NIST SHA-256
+  results, including bit-oriented vectors. The ARM emulator passed those
+  results in all four lanes and three block modes, 288 additional block
+  batches, and 288 chain batches. The symbolic check covered all 2,478
+  instructions across five modes in the two Thumb functions. Negative
+  controls detected four scalar and five assembly changes.
+- [The differential test](tools/check_lean_interop.py) compared Rust with
+  executable Lean in default and forced-scalar/partial-cache builds. It
+  checked synthetic key generation, all 1,534 cache nodes, the 24,686-byte
+  authenticated file, and state transitions including ambiguous writes.
+  XMSS slots 0, 1 and 255 and two stateless signatures matched byte for byte.
+  Both implementations rejected the tested corruptions. The host harness
+  passed 21 tests and the application integration suite passed 8. The
+  independent pinned Python reference matched four keys and 16 signatures
+  across balanced and unbalanced trees.
+- The signed app read over USB matched the saved release byte for byte.
+  Its file SHA-256 was
+  `7555b2aaa561f5ccf79c330be84f7fc920a0240c000dbda21d5a53bdcedad918`.
+  Both symbol ranges from the unstripped release and the independently
+  assembled object matched the installed image at the same relative offsets.
+  A single synthetic SLH-DSA input on Passport Prime with clearing enabled
+  signed in 4,650,665 µs. Verification took 18,188 µs. No state or file
+  writes were reported and the XMSS index was unchanged.
+
+The functional results depend on the model and translation boundaries
+described in the [proof guide](proofs/README.md#scope-and-trust). The
+single device run is a smoke test.
+
 ## 2026-12-15 ARMv7 WOTS chains and FORS leaves
 
 The host model and engine tests passed in all eight configurations with the
