@@ -1,6 +1,63 @@
 # SHA-256 and signing performance
 
-## Passport Prime, 2026-12-15
+## Passport Prime, ARMv7 assembly and WOTS, 2026-12-15
+
+With clearing enabled, the default signed one SLH-DSA input in **4.923 s**
+on KeyOS 1.5.0. That saves 881 ms (15.2%) over `1b9294d86` and 2.318 s
+(32.0%) over the restored build. The checked build saved 1.798 s (15.5%)
+over its previous median. These are device times.
+
+| Release | Median signing | Signing range | Median verification | Median complete operation |
+| --- | ---: | ---: | ---: | ---: |
+| Default, clearing | 4.923 s | 4.918–4.923 s | 18.1 ms | 4.955 s |
+| Clearing and `fault-checks` | 9.835 s | 9.835–9.863 s | 18.0 ms | 9.875 s |
+
+Each release above signed three fresh synthetic transactions with one input
+each. All used the saved benchmark key and persistent public cache. The
+[raw device timings](tests/prime-arm-2026-12-15.csv) separate the release
+runs from the prototypes and validation apps. [Validation](VALIDATION.md)
+describes the identical-input comparisons.
+
+### Experiments in order
+
+| Change | Signing | Runs |
+| --- | ---: | ---: |
+| Previous default at `1b9294d86` | 5.804 s | 3 |
+| Thumb-2 NEON, register arguments and results | 5.465 s | 1 |
+| Keep the two most recent schedule words in registers | 5.190 s | 3 |
+| Optional partial cache on that build, miss / hit | 5.199 / 4.192 s | 1 each |
+| Four WOTS leaves in parallel, cache off | 5.119 s | 1 |
+| Stream the 35 chain tips into four parallel hashes | 5.007 s | 1 |
+| Reuse a fifth prefix round | 4.921 s | 1 |
+
+The changes are cumulative except for the optional cache. Single runs show
+direction only. Assembly produced the largest general gain, about 614 ms.
+On the AArch64 host, which uses intrinsics, the median across 21 fresh inputs
+fell from 71.65 to 66.54 ms. The same host measured 132.93 ms with checks
+and 226.27 ms with forced scalar.
+
+### Partial subtree cache
+
+| Build | First signature | Reuse | Input on reuse |
+| --- | ---: | ---: | --- |
+| Release with `partial-cache` | 4.926 s | 3.978 s | Same transaction |
+| Release with both features | 9.831 s | 9.034 s | Same transaction |
+| Final validation app | 4.924 s | 4.007 s | Different digest, same tree |
+
+These are single pairs. The controlled pair selected tree 176 at leaves
+50 and 412. Both signatures matched the scalar implementation. The same
+pair was used for the earlier cache experiment. Its times and the final
+controlled pair came from separate timers around the fixture signatures.
+The CSV contains the app's transaction measurements.
+
+The optional cache stores 16 height-5 public roots per visited tree in
+session RAM. On a hit it rebuilds one 32-leaf subtree and combines the
+16 roots. The other three lower layers still require full trees. With one
+populated slot, a fresh uniformly distributed tree index has a 1 in 512
+chance of reuse. The default leaves this feature off. A hit never skips an
+independent recomputation in the checked build.
+
+## Earlier Passport Prime measurements at `1b9294d86`
 
 With clearing enabled, a single SLH-DSA signature took **5.804 seconds** on
 KeyOS 1.5.0. This saved 565 ms (8.9%) over `6b207688c` and 1.436 s (19.8%)
@@ -71,17 +128,21 @@ The signer borrows the key fields and reuses the same seed reference across lane
 
 In `fault-checks` builds, the signer independently rebuilds the FORS public key and the four lower XMSS roots using the seeds and WOTS address. The check precedes every WOTS-TW signature, including the top layer. A mismatch clears the partial signature and returns an error. The persistent top-tree cache holds authentication nodes. It does not contain the five messages to compare. See the [draft's fault guidance](https://github.com/SHRINCS/shrincs-bip/blob/4a01ad55578d83931ffa4b29f6a8931691725a12/SHRINCS.md#computation-faults).
 
-Wiping named buffers cannot guarantee erasure of compiler-generated copies or registers. In the ARMv7 release disassembly, the generic compressor loads words straight into the rolling schedule. The WOTS batch loads the seed locally and the final vector zero stores remain present. Recheck generated code after toolchain changes.
+The ARMv7 kernel works in registers and the caller's rolling schedule. It
+clears q4–q15 before returning the four output vectors in q0–q3. The caller
+wipes the schedule after the last use. Tests of the linked code compare
+stack samples after changing the seed or payload. These checks cannot
+guarantee erasure of all compiler copies or register contents. Repeat them
+after changing the compiler, build options or code.
 
 ## Implemented
 
-- **Public-seed midstate:** compress `pk_seed[16] || zeros[48]` once, then reuse that SHA-256 chaining state. The common F/PRF and H inputs need one further compression block, including padding. This applies the same constant-prefix principle used in mining.
-- **Four independent hashes per NEON vector:** WOTS chains, eligible leaf generation, and grinding counters are batched; dependencies within a chain remain sequential. The final three WOTS-TW chains use a discarded duplicate fourth lane. These are ARMv7 integer instructions, without ARMv8 SHA extensions.
-- **SHA-256 schedule.** Process the initial words in groups of four, then unroll rounds 16–63 in eights over a 16-word ring. The ARMv7 sigma operations issue the independent shifts before the shift-inserts. All 64 rounds contribute to the result. After the last round, each feed-forward addition is independent. The 16-byte path needs only the first four. Full-length SHA-256 uses the scalar implementation.
-- **FORS.** Precompute four rounds for each shared address prefix. Run the PRF and leaf hash back to back in four lanes, then combine even and odd children in place in the same 128 KiB public-node buffer. Convert the authentication nodes and final four nodes to bytes. Recompute the one selected preimage per tree for the signature.
-- **WOTS public-key generation.** Precompute the first four rounds for each public address prefix, retaining the original state for feed-forward and the prefix words for schedule expansion. Four chains run through the PRF and all 15 F steps in vector word order. Only the final tips need conversion to bytes. Variable-length signing chains still stop at their requested indices.
-- **Boolean and rotate instructions.** Choose uses bit select. Majority uses `a ^ b` followed by bit select. A two-instruction ARM inline-assembly fragment prevents the observed LLVM expansion to four logical instructions. Vector rotates use shift plus shift-insert.
-- **Aligned input blocks:** an internal 16-byte-aligned block type lets the Thumb/strict-alignment build load words and byte-reverse them, instead of loading and packing four individual bytes for each word. The final inspected compression function has no byte loads.
+- **Public-seed midstate.** Compress `pk_seed[16] || zeros[48]` once. F, PRF and H then need one further block including padding.
+- **ARMv7 SHA-256.** The [Thumb-2 kernel](src/sha256x4.S) processes four independent messages at once. It rotates the working registers by renaming them, keeps two schedule words in q14 and q15 and expands the rest in a 16-word ring. AArch64 uses NEON intrinsics. The portable scalar implementation remains available for comparison.
+- **Prefix reuse.** WOTS and FORS reuse rounds 0–4 of each public address prefix with word 4 set to zero. Adding the actual word to both `a` and `e` before round 5 gives the exact state. The schedule retains the original words. All 64 rounds contribute. Streaming hashes retain all eight sums. Only a final block returning 16 bytes can omit four independent feed-forward additions.
+- **WOTS public keys.** During SLH-DSA tree generation each lane handles a different leaf. For each of the 35 chains it computes the PRF and 15 dependent steps, then streams the public tips directly into four SHA-256 states. A 22-byte address and 560 bytes of tips fill nine whole blocks plus six bytes in the padded tenth block. Variable-length signing chains still stop at their specified indices.
+- **FORS.** Compute the PRF and leaf hash back to back, then combine children in the same 128 KiB public-node buffer. Convert authentication nodes and the final four nodes to bytes. Recompute the selected preimage per tree for the signature.
+- **Aligned input blocks.** An internal 16-byte-aligned block type allows word loads and byte reversal on the strict-alignment target.
 - **Persistent public-node cache:** all 511 nodes of the height-8 stateful tree and 1,023 nodes of the top height-9 stateless tree are computed during key creation. Payload is 24,544 bytes; the encoded file is 24,686 bytes. Loading checks the key binding and recomputes parent hashes to the stored roots. This removes authentication-tree reconstruction for XMSS and the highest SLH-DSA layer. Other SLH-DSA layers and FORS remain computed during signing. No secret WOTS intermediates are cached.
 - **Build and timing controls:** release builds use thin LTO and one codegen unit. The [SDK target specification][target] already enables `+neon`; the app preserves the SDK's PIC and `--cfg keyos` flags. The `force-scalar` feature supplies a comparison build. The UI reports the selected backend and separates signing, verification, durable state reservation, and total time.
 
@@ -91,7 +152,7 @@ Wiping named buffers cannot guarantee erasure of compiler-generated copies or re
 
 **WOTS-C grinding.** Reusing the 12 rounds preceding the counter saved less than a microsecond per median XMSS signature in two host comparisons. The extra code was left out. A specialized fixed-padding schedule also stayed out because it more than doubled the observed stack frame.
 
-**Expand caching only with measurements.** Caching all 512 child trees one layer below the current top cache requires another 8,380,416 public-node bytes plus metadata and substantial setup time. A bounded lazy cache is another option, but random signing tree addresses may give poor hit rates. Report setup cost and cold/warm signing separately.
+**Full child trees.** Retaining all 512 trees under the top layer would require 8,380,416 public-node bytes plus metadata. The optional partial cache above uses at most 131,072 root bytes, plus a 16-byte check per occupied slot, the slot table and heap overhead.
 
 ## Mining techniques that do not transfer directly
 

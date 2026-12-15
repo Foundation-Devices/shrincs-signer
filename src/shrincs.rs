@@ -822,6 +822,32 @@ fn wots_tw_pubkey_gen(
     mid.hash_adrs_slice(&pk_adrs, &wots_pk)
 }
 
+fn wots_leaves(
+    seed: &[u8; N],
+    mid: &PkSeedMidstate,
+    layer: u8,
+    tree: u64,
+    first: u32,
+) -> [[u8; N]; 4] {
+    #[cfg(all(
+        any(target_arch = "arm", target_arch = "aarch64"),
+        target_feature = "neon",
+        not(feature = "force-scalar")
+    ))]
+    {
+        let prf = pack_adrs(layer, tree, SL_WOTS_TW_PRF, first, 0, 0);
+        let hash = pack_adrs(layer, tree, SL_WOTS_TW_HASH, first, 0, 0);
+        let pk = pack_adrs(layer, tree, SL_WOTS_TW_PK, first, 0, 0);
+        neon::leaf_keys(&mid.state, &prf, &hash, &pk, seed)
+    }
+    #[cfg(not(all(
+        any(target_arch = "arm", target_arch = "aarch64"),
+        target_feature = "neon",
+        not(feature = "force-scalar")
+    )))]
+    std::array::from_fn(|i| wots_tw_pubkey_gen(seed, mid, layer, tree, first + i as u32))
+}
+
 /// Each WOTS-TW address must always sign the same value. Rebuild it from the
 /// address and seeds, independently of the signature and its authentication
 /// path. A fault in a shared sibling could otherwise pass final verification.
@@ -1070,44 +1096,71 @@ fn xmss_treehash(
     tree_address: u64,
     auth_leaf_idx: Option<u32>,
 ) -> ([u8; N], [[u8; N]; SPHX_XMSS_HEIGHT]) {
-    let leaf_count = 1u32 << SPHX_XMSS_HEIGHT;
+    xmss_subtree(
+        sk_seed,
+        mid,
+        layer,
+        tree_address,
+        auth_leaf_idx,
+        0,
+        SPHX_XMSS_HEIGHT,
+    )
+}
+
+// The subtree starts at an aligned global leaf index. Keep global indices
+// for both the WOTS keys and the internal node addresses.
+fn xmss_subtree(
+    sk_seed: &[u8; N],
+    mid: &PkSeedMidstate,
+    layer: u8,
+    tree_address: u64,
+    auth_leaf_idx: Option<u32>,
+    first: u32,
+    height: usize,
+) -> ([u8; N], [[u8; N]; SPHX_XMSS_HEIGHT]) {
+    let leaf_count = 1u32 << height;
+    debug_assert_eq!(first % leaf_count, 0);
     let mut stack: [([u8; N], u32); SPHX_XMSS_HEIGHT + 1] = [([0u8; N], 0); SPHX_XMSS_HEIGHT + 1];
     let mut sp: usize = 0;
     let mut auth = [[0u8; N]; SPHX_XMSS_HEIGHT];
 
-    for idx in 0..leaf_count {
-        let mut node = wots_tw_pubkey_gen(sk_seed, mid, layer, tree_address, idx);
-        let mut h: u32 = 0;
-        let mut cur_idx = idx;
-
-        if let Some(target) = auth_leaf_idx {
-            if cur_idx == (target ^ 1) {
-                auth[0] = node;
-            }
-        }
-
-        while sp > 0 && stack[sp - 1].1 == h {
-            sp -= 1;
-            let left = stack[sp].0;
-            let parent_idx = cur_idx >> 1;
-            let parent_h = h + 1;
-            let mut combined = [0u8; 32];
-            combined[..N].copy_from_slice(&left);
-            combined[N..].copy_from_slice(&node);
-            let adrs = pack_adrs(layer, tree_address, SL_XMSS_TREE, 0, parent_h, parent_idx);
-            node = mid.hash_adrs_short(&adrs, &combined);
-            cur_idx = parent_idx;
-            h = parent_h;
+    debug_assert!(height >= 2);
+    for base in (first..first + leaf_count).step_by(4) {
+        let leaves = wots_leaves(sk_seed, mid, layer, tree_address, base);
+        for (lane, mut node) in leaves.into_iter().enumerate() {
+            let idx = base + lane as u32;
+            let mut h: u32 = 0;
+            let mut cur_idx = idx;
 
             if let Some(target) = auth_leaf_idx {
-                if (h as usize) < SPHX_XMSS_HEIGHT && cur_idx == ((target >> h) ^ 1) {
-                    auth[h as usize] = node;
+                if cur_idx == (target ^ 1) {
+                    auth[0] = node;
                 }
             }
-        }
 
-        stack[sp] = (node, h);
-        sp += 1;
+            while sp > 0 && stack[sp - 1].1 == h {
+                sp -= 1;
+                let left = stack[sp].0;
+                let parent_idx = cur_idx >> 1;
+                let parent_h = h + 1;
+                let mut combined = [0u8; 32];
+                combined[..N].copy_from_slice(&left);
+                combined[N..].copy_from_slice(&node);
+                let adrs = pack_adrs(layer, tree_address, SL_XMSS_TREE, 0, parent_h, parent_idx);
+                node = mid.hash_adrs_short(&adrs, &combined);
+                cur_idx = parent_idx;
+                h = parent_h;
+
+                if let Some(target) = auth_leaf_idx {
+                    if (h as usize) < height && cur_idx == ((target >> h) ^ 1) {
+                        auth[h as usize] = node;
+                    }
+                }
+            }
+
+            stack[sp] = (node, h);
+            sp += 1;
+        }
     }
 
     (stack[0].0, auth)
@@ -1149,6 +1202,191 @@ fn xmss_pubkey_from_sig(
     node
 }
 
+// The layer immediately below the top has only 512 possible trees.
+// Lazy, session-only entries are scoped to one validated TreeCache. Never
+// import these roots from storage. Their reduction becomes a top WOTS message.
+#[cfg(feature = "partial-cache")]
+mod partial {
+    use super::*;
+    use std::sync::OnceLock;
+
+    const HEIGHT: usize = 5;
+    const ROOTS: usize = 1 << (SPHX_XMSS_HEIGHT - HEIGHT);
+    pub(super) const LAYER: usize = SPHX_LAYER_COUNT - 2;
+    type Roots = [[u8; N]; ROOTS];
+
+    #[derive(Clone, Debug)]
+    pub(super) struct Entry {
+        roots: Roots,
+        check: [u8; N],
+    }
+
+    pub(super) type Slot = OnceLock<Box<Entry>>;
+
+    pub(super) fn empty() -> Vec<Slot> {
+        (0..1 << SPHX_XMSS_HEIGHT)
+            .map(|_| OnceLock::new())
+            .collect()
+    }
+
+    // Protect against accidental corruption and swapped entries in RAM.
+    // The reduced root commits to all 16 subtrees in their address order.
+    fn checksum(key: &[u8; SHRINCS_PUBKEY_SIZE], tree: u64, root: &[u8; N]) -> [u8; N] {
+        let mut h = Sha256::new();
+        h.update(key);
+        h.update(&tree.to_be_bytes());
+        h.update(root);
+        h.finalize_16()
+    }
+
+    pub(super) fn treehash(
+        cache: &TreeCache,
+        sk_seed: &[u8; N],
+        mid: &PkSeedMidstate,
+        tree: u64,
+        target: u32,
+        pending: &mut Option<Box<Entry>>,
+    ) -> Result<([u8; N], [[u8; N]; SPHX_XMSS_HEIGHT]), ShrincsError> {
+        let saved = cache.partial[tree as usize].get();
+        let mut roots = saved.map_or([[0; N]; ROOTS], |entry| entry.roots);
+        let selected = target as usize >> HEIGHT;
+        let mut auth = [[0; N]; SPHX_XMSS_HEIGHT];
+        for (i, root) in roots.iter_mut().enumerate() {
+            if saved.is_some() && i != selected {
+                continue;
+            }
+            let (computed, path) = xmss_subtree(
+                sk_seed,
+                mid,
+                LAYER as u8,
+                tree,
+                Some(target),
+                (i as u32) << HEIGHT,
+                HEIGHT,
+            );
+            if i == selected {
+                auth = path;
+                if saved.is_some() && *root != computed {
+                    return Err(ShrincsError::InvalidCache);
+                }
+            }
+            *root = computed;
+        }
+
+        let mut nodes = roots;
+        for level in HEIGHT..SPHX_XMSS_HEIGHT {
+            auth[level] = nodes[((target as usize) >> level) ^ 1];
+            for i in 0..(1 << (SPHX_XMSS_HEIGHT - level - 1)) {
+                let adrs = pack_adrs(
+                    LAYER as u8,
+                    tree,
+                    SL_XMSS_TREE,
+                    0,
+                    (level + 1) as u32,
+                    i as u32,
+                );
+                nodes[i] = mid.hash_adrs_short(&adrs, nodes[2 * i..2 * i + 2].as_flattened());
+            }
+        }
+        let check = checksum(&cache.pubkey, tree, &nodes[0]);
+        if let Some(saved) = saved {
+            if check != saved.check {
+                return Err(ShrincsError::InvalidCache);
+            }
+        } else {
+            *pending = Some(Box::new(Entry { roots, check }));
+        }
+        Ok((nodes[0], auth))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn partial_cache_agrees_on_boundaries_and_rejects_corruption() {
+            let key = shrincs_keygen_cached(
+                &[0x37; 48],
+                FxmssStructure::new(TreeShape::Balanced, 8).unwrap(),
+            )
+            .unwrap();
+            let seed = key.seckey[..N].try_into().unwrap();
+            let mid = PkSeedMidstate::new(key.pubkey[..N].try_into().unwrap());
+            let mut cache = key.cache;
+            let tree = 511;
+            for leaf in [0, 31, 32, 255, 256, 283, 480, 511] {
+                let expected = xmss_treehash(seed, &mid, LAYER as u8, tree, Some(leaf));
+                let mut pending = None;
+                assert_eq!(
+                    treehash(&cache, seed, &mid, tree, leaf, &mut pending).unwrap(),
+                    expected
+                );
+                if leaf == 0 {
+                    cache.partial[511].set(pending.unwrap()).unwrap();
+                } else {
+                    assert!(pending.is_none());
+                }
+            }
+            let reject = |cache: &TreeCache, tree| {
+                assert_eq!(
+                    treehash(cache, seed, &mid, tree, 0, &mut None),
+                    Err(ShrincsError::InvalidCache)
+                );
+            };
+            cache.partial[511].get_mut().unwrap().roots[0][0] ^= 1;
+            reject(&cache, tree);
+            cache.partial[511].get_mut().unwrap().roots[0][0] ^= 1;
+            cache.partial[511].get_mut().unwrap().roots[15][0] ^= 1;
+            reject(&cache, tree);
+            cache.partial[511].get_mut().unwrap().roots[15][0] ^= 1;
+            cache.pubkey[17] ^= 1;
+            reject(&cache, tree);
+            cache.pubkey[17] ^= 1;
+            cache.partial.swap(0, 511);
+            reject(&cache, 0);
+        }
+
+        #[test]
+        fn partial_cache_matches_full_signer_across_distinct_messages() {
+            let mut key = shrincs_keygen_cached(
+                &[0x37; 48],
+                FxmssStructure::new(TreeShape::Balanced, 8).unwrap(),
+            )
+            .unwrap();
+            let raw = key.cache.to_bytes();
+            // These inputs select tree 176 at different leaves, 50 and 412.
+            let sign = |cache: &TreeCache, i| {
+                shrincs_sign_cached(&[i; 32], b"Comparison", &key.seckey, None, None, cache)
+            };
+            for i in [5, 9] {
+                let (sig, path) = sign(&key.cache, i).unwrap();
+                let expected =
+                    shrincs_sign(&[i; 32], b"Comparison", &key.seckey, None, None).unwrap();
+                assert!(shrincs_verify(&[i; 32], &sig, b"Comparison", &key.pubkey));
+                assert_eq!((sig, path), expected);
+                assert!(key.cache.partial[176].get().is_some());
+                assert_eq!(
+                    key.cache
+                        .partial
+                        .iter()
+                        .filter(|s| s.get().is_some())
+                        .count(),
+                    1
+                );
+                assert_eq!(key.cache.to_bytes(), raw);
+            }
+            let mut restored =
+                TreeCache::from_bytes(&raw, &key.pubkey, key.cache.structure).unwrap();
+            assert!(restored.partial.iter().all(|s| s.get().is_none()));
+            restored.stateless_nodes[176][0] ^= 1;
+            assert_eq!(sign(&restored, 5), Err(ShrincsError::InvalidCache));
+            assert!(restored.partial[176].get().is_none());
+            key.cache.partial[176].get_mut().unwrap().check[0] ^= 1;
+            assert_eq!(sign(&key.cache, 9), Err(ShrincsError::InvalidCache));
+        }
+    }
+}
+
 fn hypertree_sign(
     mut message: [u8; N],
     sk_seed: &[u8; N],
@@ -1159,6 +1397,8 @@ fn hypertree_sign(
     sig: &mut Vec<u8>,
 ) -> Result<(), ShrincsError> {
     let mid = PkSeedMidstate::new(pk_seed);
+    #[cfg(feature = "partial-cache")]
+    let mut pending = None;
     for j in 0..SPHX_LAYER_COUNT {
         // Both the cached top layer and freshly generated layers sign via
         // the same entry point, including the optional independent check.
@@ -1168,13 +1408,34 @@ fn hypertree_sign(
         wipe(&mut wots_sig, 0);
         if let Some(cached) = cache.filter(|_| j == SPHX_LAYER_COUNT - 1) {
             debug_assert_eq!(tree_index, 0);
+            #[cfg(feature = "partial-cache")]
+            if let Some(entry) = pending.take() {
+                // Only retain a new tree when the signature of its root
+                // reconstructs the trusted top-level WOTS public leaf.
+                let wots = &sig[sig.len() - WOTS_TW_CHAINS_SIZE..];
+                let pk =
+                    wots_tw_pubkey_from_sig(wots, &message, &mid, j as u8, tree_index, leaf_index);
+                if pk != *cached.stateless_node(0, leaf_index as usize) {
+                    return Err(ShrincsError::InvalidCache);
+                }
+                let _ = cached.partial[leaf_index as usize].set(entry);
+            }
             for level in 0..SPHX_XMSS_HEIGHT {
                 sig.extend_from_slice(
                     cached.stateless_node(level, (leaf_index as usize >> level) ^ 1),
                 );
             }
         } else {
-            let (root, auth) = xmss_treehash(sk_seed, &mid, j as u8, tree_index, Some(leaf_index));
+            let full = || xmss_treehash(sk_seed, &mid, j as u8, tree_index, Some(leaf_index));
+            #[cfg(feature = "partial-cache")]
+            let (root, auth) = match cache.filter(|_| j == partial::LAYER) {
+                Some(cache) => {
+                    partial::treehash(cache, sk_seed, &mid, tree_index, leaf_index, &mut pending)?
+                }
+                None => full(),
+            };
+            #[cfg(not(feature = "partial-cache"))]
+            let (root, auth) = full();
             sig.extend_from_slice(auth.as_flattened());
             message = root;
         }
@@ -1738,6 +1999,8 @@ pub struct TreeCache {
     structure: FxmssStructure,
     stateful_nodes: Vec<[u8; N]>,
     stateless_nodes: Vec<[u8; N]>,
+    #[cfg(feature = "partial-cache")]
+    partial: Vec<partial::Slot>,
 }
 
 pub struct GeneratedKey {
@@ -1805,6 +2068,14 @@ fn append_cached_parents(
 }
 
 impl TreeCache {
+    #[cfg(feature = "partial-cache")]
+    pub(crate) fn cached_subtrees(&self) -> u32 {
+        self.partial
+            .iter()
+            .filter(|slot| slot.get().is_some())
+            .count() as u32
+    }
+
     fn stateful_node(&self, level: usize, index: usize) -> &[u8; N] {
         &self.stateful_nodes[level_offset(self.structure.depth as usize, level) + index]
     }
@@ -1874,6 +2145,8 @@ impl TreeCache {
             structure,
             stateful_nodes: decode(&bytes[CACHE_HEADER_LEN..split]),
             stateless_nodes: decode(&bytes[split..expected_len - 32]),
+            #[cfg(feature = "partial-cache")]
+            partial: partial::empty(),
         };
         let pk_seed: &[u8; N] = pubkey[..N].try_into().unwrap();
         let mid = PkSeedMidstate::new(pk_seed);
@@ -1969,6 +2242,8 @@ pub fn shrincs_keygen_cached(
         structure,
         stateful_nodes: sf_nodes,
         stateless_nodes: sl_nodes,
+        #[cfg(feature = "partial-cache")]
+        partial: partial::empty(),
     };
     Ok(GeneratedKey {
         seckey,
@@ -2516,6 +2791,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn four_wots_leaves_agree_with_single_keys() {
+        let mid = PkSeedMidstate::new(&[0x59; N]);
+        for layer in 0..5 {
+            for base in [0, 4, 124, 252, 256, 508] {
+                let leaves = wots_leaves(&[0x37; N], &mid, layer, 0x123456789, base);
+                let expected = std::array::from_fn(|i| {
+                    wots_tw_pubkey_gen(&[0x37; N], &mid, layer, 0x123456789, base + i as u32)
+                });
+                assert_eq!(leaves, expected);
+            }
+        }
+    }
     #[test]
     fn sha256_nist_vectors() {
         assert_eq!(

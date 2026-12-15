@@ -127,6 +127,19 @@ format is versioned and bound to the full public key and tree structure. Loading
 checks the checksum, node relationships and roots. A missing or damaged cache
 is rebuilt from the saved key without changing the XMSS counter.
 
+The optional `partial-cache` feature retains public subtree roots in RAM
+for the current key. It learns one of the 512 trees directly below the top
+layer on each miss. A later signature using that tree rebuilds 32 of its
+512 leaves. This works even if the digest and selected leaf change. The
+results screen reports how many inputs reused a tree. Use fresh transactions
+when comparing performance, since signing the same transaction again will
+reuse every tree.
+
+The roots occupy 256 bytes per populated tree, up to 128 KiB plus checksums,
+slots and allocation overhead. They disappear when the signer closes.
+No changes to AppData or key creation are required. The feature is off by
+default and can be combined with `fault-checks`.
+
 See [PERFORMANCE.md](PERFORMANCE.md) for the NEON implementation, instruction
 choices, transferable Bitcoin optimizations and remaining device measurements.
 

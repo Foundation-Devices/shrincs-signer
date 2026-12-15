@@ -83,9 +83,64 @@ unsafe fn compress4_neon(initial: [u32; 8], blocks: &Blocks4) -> [[u8; 16]; 4] {
         });
         *word = vld1q_u32(words.as_ptr());
     }
-    let result = finish(compress_words::<0>(&initial, &initial, &mut w));
+    let result = finish(final_block(&initial, None, &mut w));
     clear_vectors(&mut w);
     result
+}
+
+#[cfg(all(
+    target_arch = "arm",
+    target_feature = "neon",
+    not(feature = "force-scalar")
+))]
+core::arch::global_asm!(include_str!("sha256x4.S"), options(raw));
+
+#[cfg(all(
+    target_arch = "arm",
+    target_feature = "neon",
+    not(feature = "force-scalar")
+))]
+enum Block<'a> {
+    Final(&'a [u32; 8], Option<&'a [uint32x4_t; 8]>),
+    Stream(&'a mut [uint32x4_t; 8]),
+}
+
+#[cfg(all(
+    target_arch = "arm",
+    target_feature = "neon",
+    not(feature = "force-scalar")
+))]
+#[inline(always)]
+unsafe fn arm_block(block: Block<'_>, w: &mut [uint32x4_t; 16]) -> [uint32x4_t; 4] {
+    // Keep modes and pointer sizes paired. Only stream mode writes state.
+    let (state, prefix, mode) = match block {
+        Block::Final(s, None) => (s.as_ptr(), s.as_ptr(), 0u32),
+        Block::Final(s, Some(p)) => (s.as_ptr(), p.as_ptr().cast(), 5),
+        Block::Stream(s) => (
+            s.as_mut_ptr().cast::<u32>().cast_const(),
+            std::ptr::null(),
+            8,
+        ),
+    };
+    let (a, b, c, d);
+    // SAFETY: the array references above cover all kernel accesses. Each
+    // mode overwrites the ring and returns the first four words in q0-q3.
+    // Declare every clobber, including lr and r12 for a linker veneer.
+    core::arch::asm!(
+        "bl shrincs_sha256x4_regs",
+        inout("r0") state => _,
+        inout("r1") prefix => _,
+        in("r2") w.as_mut_ptr(),
+        inout("r3") mode => _,
+        out("r12") _,
+        inout("r4") SHA256_K.as_ptr() => _,
+        out("lr") _,
+        out("q0") a, out("q1") b, out("q2") c, out("q3") d,
+        out("q4") _, out("q5") _, out("q6") _, out("q7") _,
+        out("q8") _, out("q9") _, out("q10") _, out("q11") _,
+        out("q12") _, out("q13") _, out("q14") _, out("q15") _,
+    );
+    [a, b, c, d]
 }
 
 #[cfg(all(
@@ -94,46 +149,37 @@ unsafe fn compress4_neon(initial: [u32; 8], blocks: &Blocks4) -> [[u8; 16]; 4] {
     not(feature = "force-scalar")
 ))]
 #[inline(always)]
-unsafe fn compress_words<const FIRST: usize>(
+unsafe fn final_block(
     initial: &[u32; 8],
-    working: &[u32; 8],
+    prefix: Option<&[uint32x4_t; 8]>,
     w: &mut [uint32x4_t; 16],
 ) -> [uint32x4_t; 4] {
-    // Issue the three independent shifts first. Deliberately omit `pure`
-    // to keep the sigma blocks in order. Letting LLVM move them across
-    // rounds left an input-dependent vector on the ARMv7 release stack.
-    // All operands are registers. The two small sigmas end in a logical
-    // right shift, while the two large sigmas end in a third rotation.
     #[cfg(target_arch = "arm")]
-    macro_rules! sigma {
-        ($v:expr, $x:literal, $y:literal, $z:literal, $rotate:literal) => {{
-            let result;
-            core::arch::asm!(
-                "vshl.i32 {a}, {v}, #{lx}",
-                "vshl.i32 {b}, {v}, #{ly}",
-                ".if {rotate}",
-                "vshl.i32 {c}, {v}, #{lz}",
-                ".else",
-                "vshr.u32 {c}, {v}, #{z}",
-                ".endif",
-                "vsri.32 {a}, {v}, #{x}",
-                "vsri.32 {b}, {v}, #{y}",
-                ".if {rotate}",
-                "vsri.32 {c}, {v}, #{z}",
-                ".endif",
-                "veor {a}, {a}, {b}",
-                "veor {a}, {a}, {c}",
-                v = in(qreg) $v,
-                a = out(qreg) result, b = out(qreg) _, c = out(qreg) _,
-                x = const $x, y = const $y, z = const $z,
-                lx = const 32 - $x, ly = const 32 - $y, lz = const 32 - $z,
-                rotate = const $rotate as u8,
-                options(nomem, nostack, preserves_flags),
-            );
-            result
-        }};
+    {
+        arm_block(Block::Final(initial, prefix), w)
     }
     #[cfg(target_arch = "aarch64")]
+    {
+        let state = initial.map(|x| vdupq_n_u32(x));
+        let result = match prefix {
+            Some(p) => compress_vectors::<5>(state, *p, w),
+            None => compress_vectors::<0>(state, state, w),
+        };
+        [result[0], result[1], result[2], result[3]]
+    }
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    not(feature = "force-scalar")
+))]
+#[inline(always)]
+unsafe fn compress_vectors<const FIRST: usize>(
+    initial: [uint32x4_t; 8],
+    working: [uint32x4_t; 8],
+    w: &mut [uint32x4_t; 16],
+) -> [uint32x4_t; 8] {
     macro_rules! sigma {
         ($v:expr, $x:literal, $y:literal, $z:literal, $rotate:literal) => {{
             let a = vsriq_n_u32::<$x>(vshlq_n_u32::<{ 32 - $x }>($v), $v);
@@ -146,10 +192,15 @@ unsafe fn compress_words<const FIRST: usize>(
             veorq_u32(veorq_u32(a, b), c)
         }};
     }
-    const { assert!(FIRST == 0 || FIRST == 4) };
-    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = working.map(|v| vdupq_n_u32(v));
-    // Group the initial words in fours, including when the first four
-    // rounds have already been computed for the shared address prefix.
+    const { assert!(FIRST == 0 || FIRST == 5) };
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = working;
+    if FIRST == 5 {
+        let delta = w[4];
+        a = vaddq_u32(a, delta);
+        e = vaddq_u32(e, delta);
+    }
+    // A prefix supplies rounds 0 through 4. Finish up to round 7 before
+    // entering the four-round groups below.
     let mut round = |i: usize, word: uint32x4_t| {
         let s1 = sigma!(e, 6, 11, 25, true);
         let ch = vbslq_u32(e, f, g);
@@ -171,13 +222,18 @@ unsafe fn compress_words<const FIRST: usize>(
         b = a;
         a = vaddq_u32(t1, t2);
     };
-    for base in (FIRST..16).step_by(4) {
+    if FIRST == 5 {
+        for i in 5..8 {
+            round(i, w[i]);
+        }
+    }
+    let start = if FIRST == 5 { 8 } else { 0 };
+    for base in (start..16).step_by(4) {
         for i in base..base + 4 {
             round(i, w[i]);
         }
     }
-    // Eight rounds return the working state to its original register order.
-    // Spell them out so ARMv7 LLVM unrolls the loop. Each group occupies
+    // Eight rounds restore the working-state order. Each group occupies
     // one half of the ring, so only the lookbacks need to wrap.
     for base in (16..64).step_by(8) {
         let mut expand = |offset: usize| {
@@ -199,10 +255,8 @@ unsafe fn compress_words<const FIRST: usize>(
         expand(6);
         expand(7);
     }
-    // Truncated SHA-256 still requires every round, but only four
-    // feed-forward additions. Keep the digest word-major between steps.
-    let result = [a, b, c, d];
-    std::array::from_fn(|i| vaddq_u32(vdupq_n_u32(initial[i]), result[i]))
+    let result = [a, b, c, d, e, f, g, h];
+    std::array::from_fn(|i| vaddq_u32(initial[i], result[i]))
 }
 
 #[cfg(all(
@@ -232,8 +286,9 @@ unsafe fn finish(digest: [uint32x4_t; 4]) -> [[u8; 16]; 4] {
     bytes
 }
 
-// Each group of WOTS or FORS chains shares its first 16 address bytes.
-// Retain the words for schedule expansion and the state after four rounds.
+// Precompute rounds 0..4 for each lane, setting W[4] to zero. Its real
+// value only adds to a and e at the end of round 4. Both backends add
+// it back before round 5 and expand the original words in the ring.
 #[cfg(all(
     any(target_arch = "arm", target_arch = "aarch64"),
     target_feature = "neon",
@@ -241,7 +296,7 @@ unsafe fn finish(digest: [uint32x4_t; 4]) -> [[u8; 16]; 4] {
 ))]
 struct AddressPrefix {
     words: [u32; 4],
-    working: [u32; 8],
+    working: [uint32x4_t; 8],
 }
 
 #[cfg(all(
@@ -250,13 +305,25 @@ struct AddressPrefix {
     not(feature = "force-scalar")
 ))]
 impl AddressPrefix {
-    fn new(initial: &[u32; 8], addr: &[u8; 22]) -> Self {
+    fn new(initial: &[u32; 8], addr: &[u8; 22], adjacent: bool) -> Self {
         let words =
             std::array::from_fn(|i| u32::from_be_bytes(addr[4 * i..4 * i + 4].try_into().unwrap()));
-        let mut working = *initial;
-        for i in 0..4 {
-            working = super::sha256_round(working, SHA256_K[i], words[i]);
+        let mut shared = *initial;
+        for i in 0..3 {
+            shared = super::sha256_round(shared, SHA256_K[i], words[i]);
         }
+        // Neighboring WOTS leaves change the high half of W[3]. Their
+        // keypair indices are in 0..512. All other batches share W[3].
+        let states: [[u32; 8]; 4] = std::array::from_fn(|lane| {
+            let offset = if adjacent { (lane as u32) << 16 } else { 0 };
+            let state = super::sha256_round(shared, SHA256_K[3], words[3] + offset);
+            super::sha256_round(state, SHA256_K[4], 0)
+        });
+        let working = std::array::from_fn(|i| {
+            let lanes = states.map(|s| s[i]);
+            // SAFETY: four initialized u32 values on a NEON target.
+            unsafe { vld1q_u32(lanes.as_ptr()) }
+        });
         Self { words, working }
     }
 }
@@ -278,16 +345,95 @@ pub(super) fn wots_tips(
     debug_assert_eq!(out.len() % 16, 0);
     debug_assert_eq!(&prf[14..], &[0; 8]);
     debug_assert_eq!(&hash[14..], &[0; 8]);
-    let prf = AddressPrefix::new(initial, prf);
-    let hash = AddressPrefix::new(initial, hash);
+    let prf = AddressPrefix::new(initial, prf, false);
+    let hash = AddressPrefix::new(initial, hash, false);
     let count = out.len() / 16;
     for (group, chunk) in out.chunks_mut(64).enumerate() {
         // The last three WOTS-TW chains use a duplicate fourth lane.
         let chains = std::array::from_fn(|i| (4 * group + i).min(count - 1) as u32);
         // SAFETY: this module's accelerated entry points require target-wide NEON.
-        let tips = unsafe { finish(chain_tips4::<false>(initial, &prf, &hash, &chains, seed)) };
+        let tips = unsafe {
+            finish(chain_tips4::<false, false>(
+                initial, &prf, &hash, &chains, seed,
+            ))
+        };
         chunk.copy_from_slice(&tips.as_flattened()[..chunk.len()]);
     }
+}
+
+/// Each lane builds a different WOTS key, one chain at a time. Stream
+/// the 35 public tips straight into the four parallel SHA-256 states.
+#[cfg(all(
+    any(target_arch = "arm", target_arch = "aarch64"),
+    target_feature = "neon",
+    not(feature = "force-scalar")
+))]
+pub(super) fn leaf_keys(
+    initial: &[u32; 8],
+    prf: &[u8; 22],
+    hash: &[u8; 22],
+    pk: &[u8; 22],
+    seed: &[u8; 16],
+) -> [[u8; 16]; 4] {
+    let prf = AddressPrefix::new(initial, prf, true);
+    let hash = AddressPrefix::new(initial, hash, true);
+    const {
+        assert!(super::WOTS_TW_CHAIN_COUNT == 35);
+    }
+    debug_assert_eq!(&pk[14..], &[0; 8]);
+    // SAFETY: compiled only for NEON. All vector inputs have four words.
+    // The 16-byte seed is borrowed only during each chain calculation.
+    unsafe {
+        let mut state = initial.map(|v| vdupq_n_u32(v));
+        let mut w = [vdupq_n_u32(0); 16];
+        for i in 0..4 {
+            w[i] = vdupq_n_u32(u32::from_be_bytes(pk[4 * i..4 * i + 4].try_into().unwrap()));
+        }
+        w[3] = vaddq_u32(w[3], vld1q_u32([0u32, 1 << 16, 2 << 16, 3 << 16].as_ptr()));
+        // The 22-byte address ends halfway through word 5. Carry the
+        // remaining two tip bytes across each 64-byte block boundary.
+        let mut pos = 5;
+        let mut hi = vdupq_n_u32(0);
+        for j in 0..super::WOTS_TW_CHAIN_COUNT {
+            let words = chain_tips4::<false, true>(initial, &prf, &hash, &[j as u32; 4], seed);
+            for word in words {
+                w[pos] = vsriq_n_u32::<16>(hi, word);
+                hi = vshlq_n_u32::<16>(word);
+                pos += 1;
+                if pos == 16 {
+                    full_block(&mut state, &mut w);
+                    pos = 0;
+                }
+            }
+        }
+        // Nine full blocks leave six bytes. Include the 64-byte seed
+        // block in the bit count and truncate only after block ten.
+        debug_assert_eq!(pos, 1);
+        w[1] = vorrq_u32(hi, vdupq_n_u32(0x8000));
+        w[2..15].fill(vdupq_n_u32(0));
+        w[15] = vdupq_n_u32((64 + 22 + super::WOTS_TW_CHAINS_SIZE as u32) * 8);
+        full_block(&mut state, &mut w);
+        clear_vectors(&mut w);
+        finish([state[0], state[1], state[2], state[3]])
+    }
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    not(feature = "force-scalar")
+))]
+unsafe fn full_block(state: &mut [uint32x4_t; 8], w: &mut [uint32x4_t; 16]) {
+    *state = compress_vectors::<0>(*state, *state, w);
+}
+
+#[cfg(all(
+    target_arch = "arm",
+    target_feature = "neon",
+    not(feature = "force-scalar")
+))]
+unsafe fn full_block(state: &mut [uint32x4_t; 8], w: &mut [uint32x4_t; 16]) {
+    arm_block(Block::Stream(state), w);
 }
 
 /// Leave the last four nodes for the scalar reduction. Keep earlier
@@ -307,15 +453,17 @@ pub(super) fn fors_subtrees(
     auth: &mut [[u8; 16]; super::SPHX_FORS_HEIGHT],
 ) -> [[u8; 16]; 4] {
     const HEIGHT: usize = super::SPHX_FORS_HEIGHT;
-    let prf = AddressPrefix::new(initial, prf);
-    let tree = AddressPrefix::new(initial, tree);
+    let prf = AddressPrefix::new(initial, prf, false);
+    let tree = AddressPrefix::new(initial, tree, false);
     let mut nodes = Vec::with_capacity(1 << (HEIGHT - 2));
     // SAFETY: compiled only for NEON. Each index load has four initialized
     // words and the seed load in chain_tips4 has all 16 bytes available.
     unsafe {
         for first in (0..(1u32 << HEIGHT)).step_by(4) {
             let indices = std::array::from_fn(|i| base + first + i as u32);
-            nodes.push(chain_tips4::<true>(initial, &prf, &tree, &indices, seed));
+            nodes.push(chain_tips4::<true, false>(
+                initial, &prf, &tree, &indices, seed,
+            ));
         }
         let mut w = [vdupq_n_u32(0); 16];
         for level in 0..HEIGHT - 2 {
@@ -347,7 +495,7 @@ pub(super) fn fors_subtrees(
                 w[13] = vorrq_u32(right, vdupq_n_u32(0x8000));
                 w[14] = vdupq_n_u32(0);
                 w[15] = vdupq_n_u32((64 + 22 + 32) * 8);
-                nodes[group] = compress_words::<4>(initial, &tree.working, &mut w);
+                nodes[group] = final_block(initial, Some(&tree.working), &mut w);
             }
             nodes.truncate(nodes.len() / 2);
         }
@@ -380,13 +528,14 @@ unsafe fn clear_vectors<const L: usize>(w: &mut [uint32x4_t; L]) {
     not(feature = "force-scalar")
 ))]
 #[inline(never)]
-unsafe fn chain_tips4<const FORS: bool>(
+unsafe fn chain_tips4<const FORS: bool, const LEAVES: bool>(
     initial: &[u32; 8],
     prf: &AddressPrefix,
     hash: &AddressPrefix,
     indices: &[u32; 4],
     seed: &[u8; 16],
 ) -> [uint32x4_t; 4] {
+    const { assert!(!(FORS && LEAVES)) };
     let mut w = [vdupq_n_u32(0); 16];
     // Address bytes 14..22 hold (chain, step) for WOTS or (0, index)
     // for a FORS leaf. The index can exceed 65535 and spans two words.
@@ -428,36 +577,16 @@ unsafe fn chain_tips4<const FORS: bool>(
         w[9] = vorrq_u32(vshlq_n_u32::<16>(node[3]), vdupq_n_u32(0x8000));
         w[10..15].fill(vdupq_n_u32(0));
         w[15] = vdupq_n_u32((64 + 22 + 16) * 8);
-        node = compress_words::<4>(initial, &addr.working, &mut w);
+        if LEAVES {
+            let offsets = [0u32, 1 << 16, 2 << 16, 3 << 16];
+            w[3] = vaddq_u32(w[3], vld1q_u32(offsets.as_ptr()));
+        }
+        node = final_block(initial, Some(&addr.working), &mut w);
     }
     let tips = node;
     clear_vectors(&mut node);
     clear_vectors(&mut w);
     tips
-}
-
-// LLVM sometimes expands the majority identity into four logical operations
-// on ARMv7. This short instruction sequence preserves the two-operation form.
-// It has no flags, memory, stack or carry dependency, and the test below checks
-// the entire compression against the independent scalar implementation.
-#[cfg(all(
-    target_arch = "arm",
-    target_feature = "neon",
-    not(feature = "force-scalar")
-))]
-#[inline(always)]
-unsafe fn majority(a: uint32x4_t, b: uint32x4_t, c: uint32x4_t) -> uint32x4_t {
-    let result;
-    core::arch::asm!(
-        "veor {result}, {a}, {b}",
-        "vbsl {result}, {c}, {a}",
-        result = out(qreg) result,
-        a = in(qreg) a,
-        b = in(qreg) b,
-        c = in(qreg) c,
-        options(pure, nomem, nostack, preserves_flags),
-    );
-    result
 }
 
 #[cfg(all(

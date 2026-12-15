@@ -84,6 +84,7 @@ def main():
     # A child module can call the private compressor without exposing a new
     # API in the application. Only the scratch copy includes the vectors.
     shutil.copyfile(APP / "src/neon.rs", src / "neon.rs")
+    shutil.copyfile(APP / "src/sha256x4.S", src / "sha256x4.S")
     shutil.copyfile(APP / "tests/support/sha256_cavp.rs", src / "sha256_cavp.rs")
     engine = (APP / "src/shrincs.rs").read_text()
     (src / "shrincs.rs").write_text(engine + '\n#[path = "sha256_cavp.rs"] pub mod sha256_cavp;\n')

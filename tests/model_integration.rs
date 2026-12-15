@@ -97,6 +97,15 @@ mod integration {
         let short_tx = Transaction::new(2, [4; 32], &reopened.record.public).unwrap();
         store.writes.borrow_mut().clear();
         let sl = model::sign_transaction(&mut reopened, &store, &short_tx, Algorithm::SlhDsa, |_, _| {}).unwrap();
+        #[cfg(feature = "partial-cache")]
+        {
+            assert_eq!(sl.subtree_hits + reopened.cache.cached_subtrees(), short_tx.input_count);
+            let again = model::sign_transaction(&mut reopened, &store, &short_tx, Algorithm::SlhDsa, |_, _| {}).unwrap();
+            assert_eq!(again.subtree_hits, short_tx.input_count);
+            assert_eq!(again.signatures, sl.signatures);
+            let reloaded = model::load_session(&store).unwrap().unwrap();
+            assert_eq!(reloaded.cache.cached_subtrees(), 0);
+        }
         assert_eq!(sl.signatures.len(), 2);
         assert!(sl.signatures.iter().all(|signature| signature.len() == 5777));
         assert_eq!(sl.first_index, None);

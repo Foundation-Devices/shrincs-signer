@@ -47,8 +47,11 @@ def baseline_engine(path, temp):
     if path.is_dir():
         return (path if (path / "shrincs.rs").is_file() else path / "src") / "shrincs.rs"
     with zipfile.ZipFile(path) as archive:
-        for name in ("shrincs.rs", "neon.rs"):
-            (temp / name).write_bytes(archive.read("sdk/examples/shrincs-signer/src/" + name))
+        for name in ("shrincs.rs", "neon.rs", "sha256x4.S"):
+            entry = "sdk/examples/shrincs-signer/src/" + name
+            if name == "sha256x4.S" and entry not in archive.namelist():
+                continue  # Before the dedicated ARMv7 implementation.
+            (temp / name).write_bytes(archive.read(entry))
     return temp / "shrincs.rs"
 
 
@@ -57,6 +60,7 @@ def main():
     parser.add_argument("--baseline", type=Path, help="standalone app or src folder, or restored source ZIP")
     parser.add_argument("--fault-checks", action="store_true", help="also time current with fault checks")
     parser.add_argument("--scalar", action="store_true", help="also compare with the portable scalar signer")
+    parser.add_argument("--partial-cache", action="store_true", help="also compare the session subtree cache")
     parser.add_argument("--xmss", action="store_true", help="use a different synthetic XMSS index for each input")
     parser.add_argument("--rounds", type=int, default=9, help="measured rounds after one warm-up")
     args = parser.parse_args()
@@ -64,8 +68,8 @@ def main():
         parser.error("--rounds must be positive")
     if args.xmss and args.rounds > 255:
         parser.error("the depth-8 key has 256 indices including the warm-up")
-    if args.xmss and args.fault_checks:
-        parser.error("independent WOTS-TW checks apply only to stateless signing")
+    if args.xmss and (args.fault_checks or args.partial_cache):
+        parser.error("independent WOTS-TW checks and subtree caching apply only to stateless signing")
 
     with tempfile.TemporaryDirectory(prefix="shrincs-bench-") as directory, ExitStack() as stack:
         temp = Path(directory)
@@ -78,6 +82,8 @@ def main():
             variants.append(("checked", current, ["--cfg", 'feature="fault-checks"']))
         if args.scalar:
             variants.append(("scalar", current, ["--cfg", 'feature="force-scalar"']))
+        if args.partial_cache:
+            variants.append(("partial", current, ["--cfg", 'feature="partial-cache"']))
 
         workers = []
         times = {}

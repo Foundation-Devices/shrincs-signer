@@ -355,6 +355,8 @@ pub struct SignResult {
     pub total_us: u64,
     pub first_index: Option<u32>,
     pub reused_state: bool,
+    #[cfg(feature = "partial-cache")]
+    pub subtree_hits: u32,
 }
 
 impl SignResult {
@@ -376,6 +378,8 @@ pub fn sign_transaction(
     }
     let started = Instant::now();
     let mut persistence_us = 0;
+    #[cfg(feature = "partial-cache")]
+    let prior_entries = session.cache.cached_subtrees();
     let reused_state =
         algorithm == Algorithm::Xmss && session.record.next_index < session.record.high_water;
     let first_index = if algorithm == Algorithm::Xmss {
@@ -437,6 +441,14 @@ pub fn sign_transaction(
         total_us: micros(started),
         first_index,
         reused_state,
+        // The session has one owner. Each successful stateless signature
+        // either adds one new entry or reuses one already in RAM.
+        #[cfg(feature = "partial-cache")]
+        subtree_hits: if algorithm == Algorithm::SlhDsa {
+            transaction.input_count - (session.cache.cached_subtrees() - prior_entries)
+        } else {
+            0
+        },
     })
 }
 

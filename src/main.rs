@@ -78,7 +78,10 @@ fn sync_ui(ui: &AppWindow, controller: &Controller) {
     state.set_has_key(controller.session.is_some());
     state.set_has_transaction(controller.transaction.is_some());
     state.set_capacity(model::CAPACITY as i32);
+    #[cfg(not(feature = "partial-cache"))]
     state.set_backend(backend_label().into());
+    #[cfg(feature = "partial-cache")]
+    state.set_backend(format!("{} · RAM cache", backend_label()).into());
     state.set_last_xmss(
         controller
             .last_xmss
@@ -171,6 +174,16 @@ fn sync_ui(ui: &AppWindow, controller: &Controller) {
             )
             .into(),
         );
+        #[cfg(feature = "partial-cache")]
+        if result.algorithm == Algorithm::SlhDsa {
+            state.set_result_detail(
+                format!(
+                    "{} verified · cache used for {} of {}",
+                    result.input_count, result.subtree_hits, result.input_count
+                )
+                .into(),
+            );
+        }
     }
 }
 
@@ -347,6 +360,8 @@ fn app_main(cx: AppContext, ui: AppWindow) {
                 log::info!("SHRINCS_BENCH,path={},inputs={},sign_us={},verify_us={},persist_us={},total_us={},bytes={},backend={}",
                     algorithm.label(), result.input_count, result.signing_us, result.verification_us,
                     result.persistence_us, result.total_us, result.signature_bytes(), backend_label());
+                #[cfg(feature = "partial-cache")]
+                log::info!("SHRINCS_CACHE,hits={},entries={}", result.subtree_hits, session.cache.cached_subtrees());
                 if algorithm == Algorithm::SlhDsa { controller.last_slh = Some(result.signing_us); }
                 else { controller.last_xmss = Some(result.signing_us); }
                 controller.result = Some(result);

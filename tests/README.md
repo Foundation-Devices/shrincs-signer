@@ -39,7 +39,7 @@ the corresponding tests on ARM hardware to validate and benchmark NEON.
 ```sh
 python3 tools/check_sha256.py
 python3 tools/check_sha256.py --force-scalar
-python3 tools/bench_signing.py --scalar --fault-checks --rounds 21
+python3 tools/bench_signing.py --scalar --fault-checks --partial-cache --rounds 21
 python3 tools/bench_signing.py --scalar --xmss --rounds 255
 ```
 
@@ -56,6 +56,24 @@ the checkpoints. Each of the four lanes must return the scalar digest's
 first 16 bytes for every message and all 200,000 Monte Carlo steps. The
 signer uses SIMD only for the final block of these tests. Earlier blocks
 use the full scalar chaining state.
+
+### Testing the linked ARMv7 assembly
+
+After running `tools/check_sha256.py`, use a Python environment with
+`pyelftools` and `unicorn` to check an unstripped device release ELF.
+
+```sh
+python3 tools/check_arm_sha256.py --nist target/armv7a-unknown-xous-elf/release/shrincs-signer
+```
+
+The emulator invokes the assembly symbol directly. It checks 288 four-lane
+batches against a separate Python compressor, checks memory boundaries and
+register clearing, and runs all 1,354 CAVP results through each lane of each
+mode. The streaming checks include every intermediate eight-word state.
+The two final-block modes must match the first 16 bytes. The emulator
+checks correctness only. Measure speed on Prime.
+
+### Comparing signer outputs
 
 The timing harness compares complete public keys and signatures and verifies
 each signature outside the timer. Add `--baseline /path/to/app` to include

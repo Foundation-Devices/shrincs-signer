@@ -1,6 +1,76 @@
 # Validation record
 
-## 2026-12-15 SHA-256 and FORS optimizations
+## 2026-12-15 ARMv7 assembly, WOTS and optional subtree cache
+
+All four packages matched their staged files. Their signed manifests
+matched the copies read back from Passport Prime running KeyOS 1.5.0.
+The app verified all ten release signatures. All had 5,777 bytes and zero
+persistence time. The next XMSS index stayed at 13 of 256. The default
+release was installed last. See the [timings](PERFORMANCE.md) and
+[device log measurements](tests/prime-arm-2026-12-15.csv).
+
+| Archive | SDK app hash |
+| --- | --- |
+| `shrincs-signer.app` | `eb711b7df180131a0eb7f0cfd41a95ecd8fd647cdf585a7bf711cdfbea87a90d` |
+| `shrincs-signer-checked.app` | `4d7deaed9cc29a60c6b69fd03b78d313ff551f5695b2c1be82d8b4a9e037b8bb` |
+| `shrincs-signer-cache.app` | `2355d68975651fb4ffcc220de78fcdac1b0f9b7cd6e048db3e11c45a669c335a` |
+| `shrincs-signer-checked-cache.app` | `5b4c2fbcc3ccba67a1adfbcde2a04f997525a3c3c4326c673ff4ab47b00056d0` |
+
+### SHA-256 and clearing
+
+The [NIST CAVP SHA-256 byte and bit suites](https://csrc.nist.gov/projects/cryptographic-algorithm-validation-program/secure-hashing)
+passed on Prime in a temporary validation app, on AArch64 NEON and with
+forced scalar. There were 1,154 short and long messages and 200 Monte
+Carlo checkpoints. The four lanes of the final-block routine matched the
+scalar prefix for all messages and all 200,000 Monte Carlo steps. These
+are developer checks. They confer no NIST certification.
+
+For each release ELF, the [ARM test](tools/check_arm_sha256.py) exercised
+the linked kernel under Unicorn. All 1,354 expected results matched in
+every lane of all three modes. The streaming mode also matched the full
+eight-word state after each block. Another 288 batches checked independent
+inputs, registers and memory boundaries. The kernel ran without a mapped
+stack and cleared q4–q15. A separate check ran 96 pairs each through the
+generic four-lane wrapper and three WOTS/FORS chain routines. Outputs
+matched `hashlib`. The 4 KiB stack samples matched within each pair after
+changing the payload or seed. These are sampled checks of these binaries,
+with no guarantee that every transient copy is erased.
+
+### Signing and cache checks
+
+- The [pinned SHRINCS v0.2.0 reference](https://github.com/SHRINCS/shrincs-bip/tree/4a01ad55578d83931ffa4b29f6a8931691725a12)
+  matched 4 keys and 16 signatures byte for byte. Verification, malformed
+  inputs, tampering, cache reload, corruption and exhaustion checks passed.
+- The host compared `1b9294d86`, default, checked, forced scalar and
+  partial-cache builds on 22 SLH-DSA inputs including warm-up. The previous
+  default, new default and forced scalar also agreed on all 256 balanced
+  depth-8 XMSS indices. Every public key and signature matched and verified.
+- Prime compared a deterministic public key, four XMSS signatures at
+  indices 0, 1, 127 and 255 and one SLH-DSA signature against 8,465
+  scalar fixture bytes. A second comparison matched 11,602 bytes for the
+  public key and two different SLH-DSA messages selecting the same tree.
+  Both checks used a separate synthetic key. No fixtures ship in the app.
+- The host model and cryptographic tests passed in all eight configurations.
+  The new tests compare batches of four WOTS leaves with individually
+  generated keys, cover subtree boundaries, reject corrupted and swapped
+  entries, and confirm that serialization omits session roots.
+
+| Host configuration | Ordinary cache | With partial cache |
+| --- | ---: | ---: |
+| NEON | 24 | 26 |
+| NEON with fault checks | 26 | 28 |
+| Scalar | 23 | 25 |
+| Scalar with fault checks | 25 | 27 |
+
+The optional cache checks the selected subtree and a checksum over the
+public key, tree index and reduced root. On insertion, the signature must
+reconstruct the expected top WOTS leaf. This check alone cannot establish
+that the original root was computed correctly. Only the checked builds
+independently recompute every protected message before signing it. See the
+[draft's computation fault guidance](https://github.com/SHRINCS/shrincs-bip/blob/4a01ad55578d83931ffa4b29f6a8931691725a12/SHRINCS.md#computation-faults)
+and [test instructions](tests/README.md).
+
+## Earlier 2026-12-15 SHA-256 and FORS optimizations at `1b9294d86`
 
 The [test instructions](tests/README.md) cover the host comparisons.
 The signed releases use the same engine source. The checked package enables

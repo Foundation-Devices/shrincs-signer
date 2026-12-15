@@ -14,6 +14,8 @@ exclude = [".foundation-sdk"]
 [features]
 default = []
 force-scalar = []
+# Lazily retain public subtree roots for the current benchmark session.
+partial-cache = []
 # Rebuild and compare every stateless WOTS-TW message before signing.
 fault-checks = []
 
