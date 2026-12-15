@@ -1,7 +1,53 @@
 # Validation record
 
-Validated on 2026-12-10 against the sources identified below. No physical
-Passport Prime was available in the delivery environment.
+## 2026-12-15 signing experiments
+
+| Check | Result |
+| --- | --- |
+| Optimized host tests | 23 passed with NEON and 23 with forced scalar hashing |
+| Same tests with `fault-checks` | 25 passed per backend, including rejection of a changed FORS key and a changed root at each upper layer |
+| Pinned Python reference, default build | 4 keys and 16 signatures matched byte for byte, including randomized SLH-DSA and exhausted-state fallback |
+| [Host timing comparison](PERFORMANCE.md) | 21 measured inputs plus a warm-up, identical signatures and public keys for the restored, default and checked builds |
+| SDK hardware target | Both `armv7a-unknown-xous-elf` release builds packaged successfully. Each archive matched its staged files. |
+| ARMv7 instruction emulation | Per release ELF, 96 short SHA-256 digests and 96 WOTS tips matched Python `hashlib`. The inspected schedule and chain stack slots held zeroes after each call. |
+
+The ARM check ran the linked NEON functions in Unicorn 2.1.4 with a Cortex-A7
+model. It used synthetic keys, a deliberately unaligned seed and duplicate
+padding lanes. The emulator used the register assignments and stack offsets
+observed in these specific builds. This check covers those two routines and
+their named scratch buffers. It cannot establish that all compiler-created
+copies or registers have been cleared.
+
+The checked build used an isolated copy with `default = ["fault-checks"]` in
+Cargo.toml. Only its ELF contains the independent recomputation routine.
+The following are the SDK's signed app hashes.
+
+| Archive | App hash |
+| --- | --- |
+| `shrincs-signer.app` | `075cf2769d432a211b287bb22f1789bdb4fae583f961c873de2f76bd0b2ea45c` |
+| `shrincs-signer-checked.app` | `50749c962c3deba67f6267bbdc6dbb21e52bc6252d479e2c70e1110495a78785` |
+
+### Passport Prime on KeyOS 1.5.0
+
+The restored build from baseline commit `ec7cc6cb9` ran first. The
+intermediate clearing-only build (app hash
+`5cfabf3463a95336c29975678704d5489d344c894b292f3bf4a0f00b0f4a2150`)
+ran second, followed by the checked build and the optimized default. Each
+signed manifest read back from the device matched its staged file byte for
+byte. The optimized default remains installed.
+
+Each build reused the saved key and public cache, with a fresh one-input
+synthetic transaction per launch and three separate signing operations.
+All 12 signatures were 5,777 bytes and verified on Prime. The XMSS index
+remained at 13 of 256. USB tap acknowledgements timed out during signing.
+The app's result screens and [device metrics](tests/prime-signing-2026-12-15.csv)
+confirmed completion. The [timing comparison](PERFORMANCE.md) uses those
+internal measurements and excludes USB latency. These runs exercised normal
+signing. Fault rejection was tested on the host.
+
+## Original delivery on 2026-12-10
+
+The sections below describe the original source and delivery environment.
 
 ## Source identity
 
@@ -95,7 +141,7 @@ no application errors.
 - [README.md](README.md) documents building through the Foundation CLI and
   operating the app.
 
-## Remaining device checks
+## Device checks outstanding at original delivery
 
 Build and link the release app with the current Foundation SDK and its custom
 `armv7a-unknown-xous-elf` toolchain, then install it on Passport Prime. The

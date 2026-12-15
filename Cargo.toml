@@ -14,6 +14,8 @@ exclude = [".foundation-sdk"]
 [features]
 default = []
 force-scalar = []
+# Rebuild and compare every stateless WOTS-TW message before signing.
+fault-checks = []
 
 [dependencies]
 getrandom = "0.2"

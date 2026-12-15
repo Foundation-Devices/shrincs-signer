@@ -83,6 +83,21 @@ before entering the signing screen, so disk loading is outside the signing
 measurement. The app does not pre-sign a transaction during transaction creation
 or reuse a previously completed signature as a benchmark result.
 
+## Clearing and fault checks
+
+Both builds clear explicit secret scratch buffers. The default benchmark
+measures signing with clearing enabled. The `fault-checks` build also rebuilds
+the FORS public key and four lower XMSS roots independently and compares each
+one before signing it. A mismatch discards the partial signature. The app shows
+the selected mode in **Key & timings**. The two builds share an app ID and
+storage format.
+
+Use disposable benchmark keys. The default build omits an important
+[countermeasure for hardware exposed to computation faults](https://github.com/SHRINCS/shrincs-bip/blob/4a01ad55578d83931ffa4b29f6a8931691725a12/SHRINCS.md#computation-faults).
+Both builds verify completed signatures. Verification alone can miss a faulty
+WOTS message. Explicit wiping covers the buffers described in
+[PERFORMANCE.md](PERFORMANCE.md). Compiler spills and registers can retain data.
+
 ## Cryptographic parameters and caches
 
 SHRINCS combines one stateful FXMSS root and one stateless SLH-DSA root in the
@@ -162,5 +177,4 @@ file. It tests 4 keys and 16 signatures, both paths, multiple tree shapes,
 boundaries, context/randomness variants, cached versus uncached output, cache
 corruption and tampering. Details are in [tests/README.md](tests/README.md).
 
-See [VALIDATION.md](VALIDATION.md) for checks actually completed in the delivery
-environment and the remaining hardware build and device timing work.
+See [VALIDATION.md](VALIDATION.md) for test results and remaining device checks.

@@ -59,7 +59,13 @@ fn backend_label() -> &'static str {
         target_feature = "neon",
         not(feature = "force-scalar")
     )) {
-        "ARM NEON · four parallel SHA-256 hashes"
+        if cfg!(feature = "fault-checks") {
+            "ARM NEON ×4 · clearing + fault checks"
+        } else {
+            "ARM NEON ×4 · clearing"
+        }
+    } else if cfg!(feature = "fault-checks") {
+        "Scalar SHA-256 · clearing + fault checks"
     } else if cfg!(feature = "force-scalar") {
         "Scalar SHA-256 · comparison build"
     } else {

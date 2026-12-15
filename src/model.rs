@@ -5,12 +5,12 @@
 //! but the synthetic input digests are deliberately not Bitcoin sighashes.
 //! The Store implementation must make successful writes durable before returning.
 
-use std::sync::atomic::{compiler_fence, Ordering};
 use std::time::Instant;
 
 use crate::shrincs::{
-    sha256, shrincs_keygen_cached, shrincs_pubkey_from_seckey, shrincs_sign_cached, shrincs_verify,
-    FxmssStructure, SignaturePath, TreeCache, TreeShape, SHRINCS_PUBKEY_SIZE, SHRINCS_SECKEY_SIZE,
+    erase_secret, sha256, shrincs_keygen_cached, shrincs_pubkey_from_seckey, shrincs_sign_cached,
+    shrincs_verify, FxmssStructure, SignaturePath, TreeCache, TreeShape, SHRINCS_PUBKEY_SIZE,
+    SHRINCS_SECKEY_SIZE,
 };
 
 pub const CAPACITY: u32 = 256;
@@ -51,14 +51,6 @@ impl Drop for KeyRecord {
     fn drop(&mut self) {
         erase_secret(&mut self.secret);
     }
-}
-
-pub fn erase_secret(bytes: &mut [u8]) {
-    for byte in bytes {
-        // KeyOS also scrubs freed pages. Explicitly clear seed/key buffers here.
-        unsafe { std::ptr::write_volatile(byte, 0) };
-    }
-    compiler_fence(Ordering::SeqCst);
 }
 
 pub fn structure() -> FxmssStructure {
@@ -113,15 +105,11 @@ impl KeyRecord {
         {
             return Err("Saved signer state is corrupt or from another version. Reset this benchmark to continue.".into());
         }
-        let mut secret = [0u8; SHRINCS_SECKEY_SIZE];
-        let mut public = [0u8; SHRINCS_PUBKEY_SIZE];
-        secret.copy_from_slice(&bytes[8..90]);
-        public.copy_from_slice(&bytes[90..138]);
         let u32_at = |n| u32::from_le_bytes(bytes[n..n + 4].try_into().unwrap());
         let u64_at = |n| u64::from_le_bytes(bytes[n..n + 8].try_into().unwrap());
         let record = Self {
-            secret,
-            public,
+            secret: bytes[8..90].try_into().unwrap(),
+            public: bytes[90..138].try_into().unwrap(),
             next_index: u32_at(138),
             high_water: u32_at(142),
             times: KeygenTimes {

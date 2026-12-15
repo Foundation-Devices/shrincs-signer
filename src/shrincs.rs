@@ -3,7 +3,7 @@
 
 //! SHRINCS (Shrunken SPHINCS) post-quantum hash-based signature scheme.
 //!
-//! Spec-faithful implementation of the draft SHRINCS BIP
+//! Research signer for the draft SHRINCS BIP
 //! (`SHRINCS/shrincs-bip`, `SHRINCS.md` / `impl/shrincs.py`, Dec 2026).
 //!
 //! Combines:
@@ -12,12 +12,31 @@
 //! - Stateless fallback path: SLH-DSA-SHA2 custom 2^40 budget parameter set
 //!   (fixed 5,777 bytes, safe when state is lost or exhausted).
 //!
-//! Research implementation using SHA-256.
+//! Enable `fault-checks` to independently recompute the stateless WOTS messages.
 
 #![allow(dead_code)]
 
 #[path = "neon.rs"]
 mod neon;
+
+/// Erase a fixed-size scratch buffer in one volatile operation. Ordinary fills
+/// of dead stack slots can be removed by the optimizer. This covers the named
+/// buffer only, not compiler-created spills or registers.
+#[inline(always)]
+fn wipe<T: Copy, const L: usize>(buffer: &mut [T; L], zero: T) {
+    // SAFETY: the exclusive array reference is aligned and writable. T is
+    // Copy, and every replacement element is a valid value of T.
+    unsafe { std::ptr::write_volatile(buffer, [zero; L]) };
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn erase_secret(bytes: &mut [u8]) {
+    for byte in bytes {
+        // KeyOS also scrubs freed pages. Explicitly clear seed/key buffers here.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
 
 /// Actual compiled hashing backend. Timing on the simulator is not device timing.
 pub fn hash_backend() -> &'static str {
@@ -111,6 +130,8 @@ pub enum ShrincsError {
     InvalidCache,
     UnsupportedCacheStructure,
     StateExhausted,
+    #[cfg(feature = "fault-checks")]
+    ComputationFault,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -218,6 +239,21 @@ const SHA256_K: [u32; 64] = [
 ];
 
 #[inline(always)]
+fn sha256_round([a, b, c, d, e, f, g, h]: [u32; 8], k: u32, word: u32) -> [u32; 8] {
+    let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+    let ch = (e & f) ^ ((!e) & g);
+    let t1 = h
+        .wrapping_add(s1)
+        .wrapping_add(ch)
+        .wrapping_add(k)
+        .wrapping_add(word);
+    let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+    let maj = (a & b) ^ (a & c) ^ (b & c);
+    let t2 = s0.wrapping_add(maj);
+    [t1.wrapping_add(t2), a, b, c, d.wrapping_add(t1), e, f, g]
+}
+
+#[inline(always)]
 fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
     for i in 0..16 {
@@ -234,27 +270,8 @@ fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     }
 
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-
     for i in 0..64 {
-        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-        let ch = (e & f) ^ ((!e) & g);
-        let temp1 = h
-            .wrapping_add(s1)
-            .wrapping_add(ch)
-            .wrapping_add(SHA256_K[i])
-            .wrapping_add(w[i]);
-        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-        let maj = (a & b) ^ (a & c) ^ (b & c);
-        let temp2 = s0.wrapping_add(maj);
-
-        h = g;
-        g = f;
-        f = e;
-        e = d.wrapping_add(temp1);
-        d = c;
-        c = b;
-        b = a;
-        a = temp1.wrapping_add(temp2);
+        [a, b, c, d, e, f, g, h] = sha256_round([a, b, c, d, e, f, g, h], SHA256_K[i], w[i]);
     }
 
     state[0] = state[0].wrapping_add(a);
@@ -265,14 +282,21 @@ fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     state[5] = state[5].wrapping_add(f);
     state[6] = state[6].wrapping_add(g);
     state[7] = state[7].wrapping_add(h);
+    wipe(&mut w, 0);
 }
 
-#[derive(Clone)]
 struct Sha256 {
     state: [u32; 8],
     buf: [u8; 64],
     buf_len: usize,
     total_len: u64,
+}
+
+impl Drop for Sha256 {
+    fn drop(&mut self) {
+        wipe(&mut self.state, 0);
+        wipe(&mut self.buf, 0);
+    }
 }
 
 impl Sha256 {
@@ -306,8 +330,7 @@ impl Sha256 {
             self.buf_len += take;
             data = &data[take..];
             if self.buf_len == 64 {
-                let block = self.buf;
-                sha256_compress(&mut self.state, &block);
+                sha256_compress(&mut self.state, &self.buf);
                 self.buf_len = 0;
             }
         }
@@ -325,15 +348,14 @@ impl Sha256 {
     }
 
     #[inline]
-    fn finalize(mut self) -> [u8; 32] {
+    fn finalize(&mut self) -> [u8; 32] {
         let bit_len = self.total_len * 8;
         self.buf[self.buf_len] = 0x80;
         self.buf_len += 1;
 
         if self.buf_len > 56 {
             self.buf[self.buf_len..64].fill(0);
-            let block = self.buf;
-            sha256_compress(&mut self.state, &block);
+            sha256_compress(&mut self.state, &self.buf);
             self.buf = [0u8; 64];
             self.buf_len = 0;
         } else {
@@ -341,8 +363,7 @@ impl Sha256 {
         }
 
         self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        let block = self.buf;
-        sha256_compress(&mut self.state, &block);
+        sha256_compress(&mut self.state, &self.buf);
 
         let mut out = [0u8; 32];
         for (i, word) in self.state.iter().enumerate() {
@@ -352,10 +373,11 @@ impl Sha256 {
     }
 
     #[inline]
-    fn finalize_16(self) -> [u8; 16] {
-        let full = self.finalize();
+    fn finalize_16(&mut self) -> [u8; 16] {
+        let mut full = self.finalize();
         let mut out = [0u8; 16];
         out.copy_from_slice(&full[..16]);
+        wipe(&mut full, 0);
         out
     }
 }
@@ -392,6 +414,8 @@ impl PkSeedMidstate {
         for i in 0..4 {
             out[i * 4..i * 4 + 4].copy_from_slice(&state[i].to_be_bytes());
         }
+        wipe(&mut state, 0);
+        wipe(&mut block, 0);
         out
     }
 
@@ -401,28 +425,19 @@ impl PkSeedMidstate {
     fn hash_adrs_short4<const P: usize>(
         &self,
         addresses: &[[u8; 22]; 4],
-        payloads: &[[u8; P]; 4],
+        payloads: [&[u8; P]; 4],
     ) -> [[u8; N]; 4] {
         assert!(P <= 33);
         let mut blocks = neon::Blocks4([[0u8; 64]; 4]);
         for lane in 0..4 {
             blocks.0[lane][..22].copy_from_slice(&addresses[lane]);
-            blocks.0[lane][22..22 + P].copy_from_slice(&payloads[lane]);
+            blocks.0[lane][22..22 + P].copy_from_slice(payloads[lane]);
             blocks.0[lane][22 + P] = 0x80;
             blocks.0[lane][56..].copy_from_slice(&(((64 + 22 + P) as u64) * 8).to_be_bytes());
         }
-        Self::first_16(neon::compress4(self.state, &blocks))
-    }
-
-    #[inline]
-    fn first_16(states: [[u32; 8]; 4]) -> [[u8; N]; 4] {
-        std::array::from_fn(|lane| {
-            let mut out = [0u8; N];
-            for word in 0..4 {
-                out[word * 4..word * 4 + 4].copy_from_slice(&states[lane][word].to_be_bytes());
-            }
-            out
-        })
+        let out = neon::compress4_16(self.state, &blocks);
+        wipe(&mut blocks.0, [0; 64]);
+        out
     }
 
     fn hash_grind4(&self, prefix: &[u8; 10], digest: &[u8; 32], first: u16) -> [[u8; N]; 4] {
@@ -434,7 +449,9 @@ impl PkSeedMidstate {
             blocks.0[lane][52] = 0x80;
             blocks.0[lane][56..].copy_from_slice(&(116u64 * 8).to_be_bytes());
         }
-        Self::first_16(neon::compress4(self.state, &blocks))
+        let out = neon::compress4_16(self.state, &blocks);
+        wipe(&mut blocks.0, [0; 64]);
+        out
     }
 
     /// Streaming hash for `adrs[22] || payload` of arbitrary length.
@@ -470,26 +487,26 @@ impl PkSeedMidstate {
 
 fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     debug_assert!(key.len() <= 64);
-    let mut padded = [0u8; 64];
-    padded[..key.len()].copy_from_slice(key);
-
     let mut ipad = [0x36u8; 64];
     let mut opad = [0x5cu8; 64];
-    for i in 0..64 {
-        ipad[i] ^= padded[i];
-        opad[i] ^= padded[i];
+    for i in 0..key.len() {
+        ipad[i] ^= key[i];
+        opad[i] ^= key[i];
     }
 
     let mut inner = Sha256::new();
     inner.update(&ipad);
+    wipe(&mut ipad, 0);
     for p in parts {
         inner.update(p);
     }
-    let inner_hash = inner.finalize();
+    let mut inner_hash = inner.finalize();
 
     let mut outer = Sha256::new();
     outer.update(&opad);
+    wipe(&mut opad, 0);
     outer.update(&inner_hash);
+    wipe(&mut inner_hash, 0);
     outer.finalize()
 }
 
@@ -599,9 +616,10 @@ fn prf_msg_sl(
     msg: &[u8],
 ) -> [u8; N] {
     let prefix = [0u8, ctx.len() as u8];
-    let mac = hmac_sha256(sk_prf, &[opt_rand, &prefix, ctx, sf_root, msg]);
+    let mut mac = hmac_sha256(sk_prf, &[opt_rand, &prefix, ctx, sf_root, msg]);
     let mut out = [0u8; N];
     out.copy_from_slice(&mac[..N]);
+    wipe(&mut mac, 0);
     out
 }
 
@@ -655,9 +673,11 @@ fn prf_msg_sf(
     leaf[1..9].copy_from_slice(&leaf_index.to_be_bytes());
     let prefix = [0u8, ctx.len() as u8];
 
-    let mac = hmac_sha256(&key, &[pk_seed, &leaf, &prefix, ctx, sl_root, msg]);
+    let mut mac = hmac_sha256(&key, &[pk_seed, &leaf, &prefix, ctx, sl_root, msg]);
+    wipe(&mut key, 0);
     let mut out = [0u8; N];
     out.copy_from_slice(&mac[..N]);
+    wipe(&mut mac, 0);
     out
 }
 
@@ -722,6 +742,17 @@ fn wots_elements(
         target_feature = "neon",
         not(feature = "force-scalar")
     ));
+    // Public-key generation accounts for almost all WOTS work. Every
+    // chain goes to the tip, so all four lanes can advance in lockstep.
+    #[cfg(all(
+        any(target_arch = "arm", target_arch = "aarch64"),
+        target_feature = "neon",
+        not(feature = "force-scalar")
+    ))]
+    if stops.iter().all(|&stop| stop == 15) {
+        neon::wots_tips(&mid.state, &prf_base, &hash_base, sk_seed, out);
+        return;
+    }
     let mut first = 0;
     while first < stops.len() {
         let count = (stops.len() - first).min(4);
@@ -731,7 +762,8 @@ fn wots_elements(
                 a[14..18].copy_from_slice(&((first + lane.min(count - 1)) as u32).to_be_bytes());
                 a
             });
-            let mut nodes = mid.hash_adrs_short4(&adrs, &[*sk_seed; 4]);
+            let mut nodes = mid.hash_adrs_short4(&adrs, [sk_seed; 4]);
+            let mut next = [[0; N]; 4];
             let max_stop = *stops[first..first + count].iter().max().unwrap();
             for step in 0..max_stop {
                 for lane in 0..4 {
@@ -740,7 +772,7 @@ fn wots_elements(
                         .copy_from_slice(&((first + lane.min(count - 1)) as u32).to_be_bytes());
                     adrs[lane][18..22].copy_from_slice(&(step as u32).to_be_bytes());
                 }
-                let next = mid.hash_adrs_short4(&adrs, &nodes);
+                next = mid.hash_adrs_short4(&adrs, nodes.each_ref());
                 for lane in 0..4 {
                     if step < stops[first + lane.min(count - 1)] {
                         nodes[lane] = next[lane];
@@ -750,6 +782,8 @@ fn wots_elements(
             for lane in 0..count {
                 out[(first + lane) * N..(first + lane + 1) * N].copy_from_slice(&nodes[lane]);
             }
+            wipe(&mut nodes, [0; N]);
+            wipe(&mut next, [0; N]);
             first += count;
         } else {
             let mut adrs = prf_base;
@@ -762,6 +796,7 @@ fn wots_elements(
                 node = mid.hash_adrs_short(&adrs, &node);
             }
             out[first * N..(first + 1) * N].copy_from_slice(&node);
+            wipe(&mut node, 0);
             first += 1;
         }
     }
@@ -787,25 +822,61 @@ fn wots_tw_pubkey_gen(
     mid.hash_adrs_slice(&pk_adrs, &wots_pk)
 }
 
-fn wots_tw_sign(
-    message: &[u8; N],
+/// Each WOTS-TW address must always sign the same value. Rebuild it from the
+/// address and seeds, independently of the signature and its authentication
+/// path. A fault in a shared sibling could otherwise pass final verification.
+#[cfg(feature = "fault-checks")]
+#[inline(never)]
+fn recompute_wots_message(
     sk_seed: &[u8; N],
-    mid: &PkSeedMidstate,
+    pk_seed: &[u8; N],
     layer: u8,
     tree_address: u64,
     keypair_index: u32,
-) -> [u8; WOTS_TW_CHAINS_SIZE] {
+) -> [u8; N] {
+    let mid = PkSeedMidstate::new(pk_seed);
+    if layer > 0 {
+        // Invert the address split used to advance to this layer.
+        let child_tree = (tree_address << SPHX_XMSS_HEIGHT) | u64::from(keypair_index);
+        return xmss_treehash(sk_seed, &mid, layer - 1, child_tree, None).0;
+    }
+
+    // The FORS public key depends only on the address and seeds. The target
+    // leaf selects an authentication path, so any target gives the same root.
+    let mut roots = [0u8; SPHX_FORS_COUNT * N];
+    for (i, slot) in roots.chunks_exact_mut(N).enumerate() {
+        let (mut preimage, _, root) =
+            fors_tree_sign_and_root(sk_seed, &mid, 0, tree_address, keypair_index, i as u32, 0);
+        wipe(&mut preimage, 0);
+        slot.copy_from_slice(&root);
+    }
+    let adrs = pack_adrs(0, tree_address, SL_FORS_ROOTS, keypair_index, 0, 0);
+    mid.hash_adrs_slice(&adrs, &roots)
+}
+
+fn wots_tw_sign(
+    message: &[u8; N],
+    sk_seed: &[u8; N],
+    pk_seed: &[u8; N],
+    layer: u8,
+    tree_address: u64,
+    keypair_index: u32,
+) -> Result<[u8; WOTS_TW_CHAINS_SIZE], ShrincsError> {
+    #[cfg(feature = "fault-checks")]
+    if recompute_wots_message(sk_seed, pk_seed, layer, tree_address, keypair_index) != *message {
+        return Err(ShrincsError::ComputationFault);
+    }
     let indexes = wots_tw_message_to_indexes(message);
     let mut sig = [0u8; WOTS_TW_CHAINS_SIZE];
     wots_elements(
         sk_seed,
-        mid,
+        &PkSeedMidstate::new(pk_seed),
         pack_adrs(layer, tree_address, SL_WOTS_TW_PRF, keypair_index, 0, 0),
         pack_adrs(layer, tree_address, SL_WOTS_TW_HASH, keypair_index, 0, 0),
         &indexes,
         &mut sig,
     );
-    sig
+    Ok(sig)
 }
 
 fn wots_tw_pubkey_from_sig(
@@ -1042,26 +1113,6 @@ fn xmss_treehash(
     (stack[0].0, auth)
 }
 
-fn xmss_sign_and_root(
-    message: &[u8; N],
-    sk_seed: &[u8; N],
-    keypair_index: u32,
-    mid: &PkSeedMidstate,
-    layer: u8,
-    tree_address: u64,
-) -> ([u8; SPHX_XMSS_SIGNATURE_SIZE], [u8; N]) {
-    let wots_sig = wots_tw_sign(message, sk_seed, mid, layer, tree_address, keypair_index);
-    let (root, auth) = xmss_treehash(sk_seed, mid, layer, tree_address, Some(keypair_index));
-
-    let mut sig = [0u8; SPHX_XMSS_SIGNATURE_SIZE];
-    sig[..WOTS_TW_CHAINS_SIZE].copy_from_slice(&wots_sig);
-    for j in 0..SPHX_XMSS_HEIGHT {
-        sig[WOTS_TW_CHAINS_SIZE + j * N..WOTS_TW_CHAINS_SIZE + (j + 1) * N]
-            .copy_from_slice(&auth[j]);
-    }
-    (sig, root)
-}
-
 fn xmss_pubkey_from_sig(
     keypair_index: u32,
     signature: &[u8],
@@ -1101,33 +1152,36 @@ fn xmss_pubkey_from_sig(
 fn hypertree_sign(
     mut message: [u8; N],
     sk_seed: &[u8; N],
-    mid: &PkSeedMidstate,
+    pk_seed: &[u8; N],
     mut tree_index: u64,
     mut leaf_index: u32,
     cache: Option<&TreeCache>,
-) -> Vec<u8> {
-    let mut sig = Vec::with_capacity(HYPERTREE_SIGNATURE_SIZE);
+    sig: &mut Vec<u8>,
+) -> Result<(), ShrincsError> {
+    let mid = PkSeedMidstate::new(pk_seed);
     for j in 0..SPHX_LAYER_COUNT {
-        let (layer_sig, root) = if let Some(cached) = cache.filter(|_| j == SPHX_LAYER_COUNT - 1) {
+        // Both the cached top layer and freshly generated layers sign via
+        // the same entry point, including the optional independent check.
+        let mut wots_sig =
+            wots_tw_sign(&message, sk_seed, pk_seed, j as u8, tree_index, leaf_index)?;
+        sig.extend_from_slice(&wots_sig);
+        wipe(&mut wots_sig, 0);
+        if let Some(cached) = cache.filter(|_| j == SPHX_LAYER_COUNT - 1) {
             debug_assert_eq!(tree_index, 0);
-            let wots_sig = wots_tw_sign(&message, sk_seed, mid, j as u8, tree_index, leaf_index);
-            let mut layer_sig = [0u8; SPHX_XMSS_SIGNATURE_SIZE];
-            layer_sig[..WOTS_TW_CHAINS_SIZE].copy_from_slice(&wots_sig);
             for level in 0..SPHX_XMSS_HEIGHT {
-                let sibling = cached.stateless_node(level, (leaf_index as usize >> level) ^ 1);
-                layer_sig[WOTS_TW_CHAINS_SIZE + level * N..WOTS_TW_CHAINS_SIZE + (level + 1) * N]
-                    .copy_from_slice(sibling);
+                sig.extend_from_slice(
+                    cached.stateless_node(level, (leaf_index as usize >> level) ^ 1),
+                );
             }
-            (layer_sig, *cached.stateless_nodes.last().unwrap())
         } else {
-            xmss_sign_and_root(&message, sk_seed, leaf_index, mid, j as u8, tree_index)
-        };
-        message = root;
+            let (root, auth) = xmss_treehash(sk_seed, &mid, j as u8, tree_index, Some(leaf_index));
+            sig.extend_from_slice(auth.as_flattened());
+            message = root;
+        }
         leaf_index = (tree_index & ((1u64 << SPHX_XMSS_HEIGHT) - 1)) as u32;
         tree_index >>= SPHX_XMSS_HEIGHT;
-        sig.extend_from_slice(&layer_sig);
     }
-    sig
+    Ok(())
 }
 
 fn hypertree_verify(
@@ -1403,14 +1457,15 @@ fn fors_tree_sign_and_root4(
                 base + (first + lane) as u32,
             )
         });
-        let preimages = mid.hash_adrs_short4(&addresses, &[*sk_seed; 4]);
+        let mut preimages = mid.hash_adrs_short4(&addresses, [sk_seed; 4]);
         if (first..first + 4).contains(&(target_local_leaf as usize)) {
             selected_secret = preimages[target_local_leaf as usize - first];
         }
         for address in &mut addresses {
             address[9] = SL_FORS_TREE;
         }
-        let leaves = mid.hash_adrs_short4(&addresses, &preimages);
+        let leaves = mid.hash_adrs_short4(&addresses, preimages.each_ref());
+        wipe(&mut preimages, [0; N]);
         nodes.extend_from_slice(&leaves);
     }
     let mut auth = [[0u8; N]; SPHX_FORS_HEIGHT];
@@ -1436,7 +1491,7 @@ fn fors_tree_sign_and_root4(
                     pair[N..].copy_from_slice(&nodes[(first + lane) * 2 + 1]);
                     pair
                 });
-                let parents = mid.hash_adrs_short4(&addresses, &children);
+                let parents = mid.hash_adrs_short4(&addresses, children.each_ref());
                 // The inputs for the whole batch were copied before writing
                 // any parent, so this in-place reduction never overwrites an
                 // unread child.
@@ -1483,7 +1538,8 @@ fn fors_tree_sign_and_root_scalar(
 
     for local_idx in 0..leaves_per_tree {
         let global_idx = base_leaf + local_idx;
-        let preimage = fors_sk_gen(sk_seed, mid, layer, tree_address, keypair_index, global_idx);
+        let mut preimage =
+            fors_sk_gen(sk_seed, mid, layer, tree_address, keypair_index, global_idx);
         if local_idx == target_local_leaf {
             secret_preimage = preimage;
         }
@@ -1496,6 +1552,7 @@ fn fors_tree_sign_and_root_scalar(
             global_idx,
         );
         let mut node = mid.hash_adrs_short(&leaf_adrs, &preimage);
+        wipe(&mut preimage, 0);
         let mut h: u32 = 0;
         let mut cur_idx = global_idx;
 
@@ -1542,13 +1599,13 @@ fn fors_sign_and_pk(
     layer: u8,
     tree_address: u64,
     keypair_index: u32,
-) -> (Vec<u8>, [u8; N]) {
+    sig: &mut Vec<u8>,
+) -> [u8; N] {
     let index_set = base_2b(message_digest, SPHX_FORS_HEIGHT, SPHX_FORS_COUNT);
-    let mut sig = Vec::with_capacity(FORS_SIGNATURE_SIZE);
     let mut roots = [0u8; SPHX_FORS_COUNT * N];
 
     for i in 0..SPHX_FORS_COUNT {
-        let (preimage, auth, root) = fors_tree_sign_and_root(
+        let (mut preimage, auth, root) = fors_tree_sign_and_root(
             sk_seed,
             mid,
             layer,
@@ -1558,6 +1615,7 @@ fn fors_sign_and_pk(
             index_set[i],
         );
         sig.extend_from_slice(&preimage);
+        wipe(&mut preimage, 0);
         for level in 0..SPHX_FORS_HEIGHT {
             sig.extend_from_slice(&auth[level]);
         }
@@ -1565,8 +1623,7 @@ fn fors_sign_and_pk(
     }
 
     let roots_adrs = pack_adrs(layer, tree_address, SL_FORS_ROOTS, keypair_index, 0, 0);
-    let fors_pk = mid.hash_adrs_slice(&roots_adrs, &roots);
-    (sig, fors_pk)
+    mid.hash_adrs_slice(&roots_adrs, &roots)
 }
 
 fn fors_pubkey_from_sig(
@@ -1669,22 +1726,34 @@ fn slh_dsa_sign(
     sf_root: &[u8; N],
     opt_rand: Option<&[u8; N]>,
     cache: Option<&TreeCache>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, ShrincsError> {
     let mid = PkSeedMidstate::new(pk_seed);
     let rand_in = opt_rand.unwrap_or(pk_seed);
     let r = prf_msg_sl(sk_prf, rand_in, ctx, sf_root, message);
     let (fors_digest, tree_index, leaf_index) =
         slh_dsa_digest_message(&r, pk_seed, sl_root, ctx, sf_root, message);
 
-    let (fors_sig, fors_pk) =
-        fors_sign_and_pk(&fors_digest, sk_seed, &mid, 0, tree_index, leaf_index);
-    let ht_sig = hypertree_sign(fors_pk, sk_seed, &mid, tree_index, leaf_index, cache);
-
+    // One allocation for all fragments. A failed check must discard the
+    // FORS preimages and any lower-layer WOTS signatures already produced.
     let mut out = Vec::with_capacity(SPHX_SIGNATURE_SIZE);
     out.extend_from_slice(&r);
-    out.extend_from_slice(&fors_sig);
-    out.extend_from_slice(&ht_sig);
-    out
+    let fors_pk = fors_sign_and_pk(
+        &fors_digest,
+        sk_seed,
+        &mid,
+        0,
+        tree_index,
+        leaf_index,
+        &mut out,
+    );
+    if let Err(error) = hypertree_sign(
+        fors_pk, sk_seed, pk_seed, tree_index, leaf_index, cache, &mut out,
+    ) {
+        erase_secret(&mut out);
+        return Err(error);
+    }
+    debug_assert_eq!(out.len(), SPHX_SIGNATURE_SIZE);
+    Ok(out)
 }
 
 fn slh_dsa_verify(
@@ -1979,17 +2048,12 @@ pub fn shrincs_keygen(
     sf_structure: FxmssStructure,
 ) -> Result<([u8; SHRINCS_SECKEY_SIZE], [u8; SHRINCS_PUBKEY_SIZE]), ShrincsError> {
     FxmssStructure::new(sf_structure.shape, sf_structure.depth)?;
-    let mut sk_seed = [0u8; N];
-    let mut sk_prf = [0u8; N];
-    let mut pk_seed = [0u8; N];
-    sk_seed.copy_from_slice(&seed[0..16]);
-    sk_prf.copy_from_slice(&seed[16..32]);
-    pk_seed.copy_from_slice(&seed[32..48]);
-
-    let mid = PkSeedMidstate::new(&pk_seed);
-    let (sl_root, _) = xmss_treehash(&sk_seed, &mid, (SPHX_LAYER_COUNT - 1) as u8, 0, None);
+    let sk_seed: &[u8; N] = seed[..N].try_into().unwrap();
+    let pk_seed: &[u8; N] = seed[32..48].try_into().unwrap();
+    let mid = PkSeedMidstate::new(pk_seed);
+    let (sl_root, _) = xmss_treehash(sk_seed, &mid, (SPHX_LAYER_COUNT - 1) as u8, 0, None);
     let sf_root = fxmss_node(
-        &sk_seed,
+        sk_seed,
         0,
         FXMSS_HEIGHT,
         &mid,
@@ -1998,15 +2062,13 @@ pub fn shrincs_keygen(
     );
 
     let mut seckey = [0u8; SHRINCS_SECKEY_SIZE];
-    seckey[0..16].copy_from_slice(&sk_seed);
-    seckey[16..32].copy_from_slice(&sk_prf);
-    seckey[32..48].copy_from_slice(&pk_seed);
+    seckey[..48].copy_from_slice(seed);
     seckey[48..64].copy_from_slice(&sl_root);
     seckey[64..66].copy_from_slice(&sf_structure.to_bytes());
     seckey[66..82].copy_from_slice(&sf_root);
 
     let mut pubkey = [0u8; SHRINCS_PUBKEY_SIZE];
-    pubkey[0..16].copy_from_slice(&pk_seed);
+    pubkey[0..16].copy_from_slice(pk_seed);
     pubkey[16..32].copy_from_slice(&sl_root);
     pubkey[32..48].copy_from_slice(&sf_root);
 
@@ -2113,25 +2175,20 @@ fn shrincs_sign_impl(
         return Err(ShrincsError::ContextTooLong);
     }
 
-    let mut sk_seed = [0u8; N];
-    let mut sk_prf = [0u8; N];
-    let mut pk_seed = [0u8; N];
-    let mut sl_root = [0u8; N];
-    let mut sf_root = [0u8; N];
-    sk_seed.copy_from_slice(&seckey[0..16]);
-    sk_prf.copy_from_slice(&seckey[16..32]);
-    pk_seed.copy_from_slice(&seckey[32..48]);
-    sl_root.copy_from_slice(&seckey[48..64]);
+    let sk_seed: &[u8; N] = seckey[..16].try_into().unwrap();
+    let sk_prf: &[u8; N] = seckey[16..32].try_into().unwrap();
+    let pk_seed: &[u8; N] = seckey[32..48].try_into().unwrap();
+    let sl_root: &[u8; N] = seckey[48..64].try_into().unwrap();
     let sf_structure = FxmssStructure::from_bytes([seckey[64], seckey[65]])?;
-    sf_root.copy_from_slice(&seckey[66..82]);
+    let sf_root: &[u8; N] = seckey[66..82].try_into().unwrap();
 
     let leaf_position = shrincs_sf_leaf_select(sf_structure, state_ctr);
 
     let Some((leaf_index, leaf_height)) = leaf_position else {
         // Stateless fallback path
         let slh_sig = slh_dsa_sign(
-            message, ctx, &sk_seed, &sk_prf, &pk_seed, &sl_root, &sf_root, opt_rand, cache,
-        );
+            message, ctx, sk_seed, sk_prf, pk_seed, sl_root, sf_root, opt_rand, cache,
+        )?;
         let mut sig = Vec::with_capacity(SHRINCS_SL_SIGNATURE_SIZE);
         sig.push(FXMSS_HEIGHT);
         sig.extend_from_slice(&slh_sig);
@@ -2139,29 +2196,29 @@ fn shrincs_sign_impl(
     };
 
     // Stateful FXMSS path
-    let mid = PkSeedMidstate::new(&pk_seed);
+    let mid = PkSeedMidstate::new(pk_seed);
     let r = prf_msg_sf(
-        &sk_prf,
-        &pk_seed,
+        sk_prf,
+        pk_seed,
         leaf_height,
         leaf_index,
         ctx,
-        &sl_root,
+        sl_root,
         message,
     );
     let message_digest = h_msg_sf(
         &r,
-        &pk_seed,
-        &sf_root,
+        pk_seed,
+        sf_root,
         leaf_height,
         leaf_index,
         ctx,
-        &sl_root,
+        sl_root,
         message,
     );
     let fxmss_sig = fxmss_sign(
         &message_digest,
-        &sk_seed,
+        sk_seed,
         leaf_index,
         leaf_height,
         &mid,
@@ -2301,6 +2358,92 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "fault-checks")]
+    #[test]
+    fn stateless_signer_rejects_faulty_fors_key_before_first_layer() {
+        let sk_seed = [0x21; N];
+        let pk_seed = [0x43; N];
+        let mid = PkSeedMidstate::new(&pk_seed);
+        let (tree, leaf) = (0xabcdef123, 511);
+        let mut sig = Vec::new();
+        let mut fors_pk = fors_sign_and_pk(
+            &[0xa5; FORS_DIGEST_SIZE],
+            &sk_seed,
+            &mid,
+            0,
+            tree,
+            leaf,
+            &mut sig,
+        );
+        let before = sig.len();
+        fors_pk[0] ^= 1;
+        assert_eq!(
+            hypertree_sign(fors_pk, &sk_seed, &pk_seed, tree, leaf, None, &mut sig),
+            Err(ShrincsError::ComputationFault)
+        );
+        assert_eq!(sig.len(), before);
+    }
+
+    #[cfg(feature = "fault-checks")]
+    #[test]
+    fn stateless_signer_rejects_faulty_root_before_each_upper_layer() {
+        let sk_seed = [0x12; N];
+        let pk_seed = [0x34; N];
+        let mid = PkSeedMidstate::new(&pk_seed);
+        let mut tree = 0xabcdef123;
+        for layer in 1..SPHX_LAYER_COUNT as u8 {
+            let (mut root, _) = xmss_treehash(&sk_seed, &mid, layer - 1, tree, Some(42));
+            let leaf = (tree & ((1 << SPHX_XMSS_HEIGHT) - 1)) as u32;
+            tree >>= SPHX_XMSS_HEIGHT;
+            root[N - 1] ^= 1;
+            assert!(matches!(
+                wots_tw_sign(&root, &sk_seed, &pk_seed, layer, tree, leaf),
+                Err(ShrincsError::ComputationFault)
+            ));
+        }
+    }
+
+    #[test]
+    fn clear_fixed_and_variable_scratch() {
+        let mut schedule = [0x5a5a_5a5au32; 64];
+        wipe(&mut schedule, 0);
+        assert_eq!(schedule, [0; 64]);
+        let mut bytes = vec![0x5a; 82];
+        erase_secret(&mut bytes);
+        assert_eq!(bytes, [0; 82]);
+    }
+
+    #[test]
+    fn public_wots_tips_match_scalar_chains() {
+        let sk = std::array::from_fn(|i| (i * 17) as u8);
+        let mid = PkSeedMidstate::new(&[0x59; N]);
+        for (mut prf, mut hash, count) in [
+            (
+                pack_adrs(3, 0xabcdef123, SL_WOTS_TW_PRF, 511, 0, 0),
+                pack_adrs(3, 0xabcdef123, SL_WOTS_TW_HASH, 511, 0, 0),
+                WOTS_TW_CHAIN_COUNT,
+            ),
+            (
+                pack_adrs(247, 255, SF_WOTS_C_PRF, 0x01080000, 0, 0),
+                pack_adrs(247, 255, SF_WOTS_C_HASH, 0, 0, 0),
+                WOTS_C_CHAIN_COUNT,
+            ),
+        ] {
+            let mut tips = vec![0; count * N];
+            wots_elements(&sk, &mid, prf, hash, &vec![15; count], &mut tips);
+            for (i, tip) in tips.chunks_exact(N).enumerate() {
+                prf[14..18].copy_from_slice(&(i as u32).to_be_bytes());
+                hash[14..18].copy_from_slice(&(i as u32).to_be_bytes());
+                let mut node = mid.hash_adrs_short(&prf, &sk);
+                for step in 0u32..15 {
+                    hash[18..22].copy_from_slice(&step.to_be_bytes());
+                    node = mid.hash_adrs_short(&hash, &node);
+                }
+                assert_eq!(tip, node, "chain {i} of {count}");
+            }
+        }
+    }
+
     #[test]
     fn parallel_short_hashes_and_grinding_match_scalar() {
         let mid = PkSeedMidstate::new(&[0x7b; N]);
@@ -2309,7 +2452,7 @@ mod tests {
         });
         let payloads: [[u8; 16]; 4] =
             std::array::from_fn(|lane| std::array::from_fn(|j| (lane * 37 + j * 5) as u8));
-        let hashes = mid.hash_adrs_short4(&addresses, &payloads);
+        let hashes = mid.hash_adrs_short4(&addresses, payloads.each_ref());
         for lane in 0..4 {
             assert_eq!(
                 hashes[lane],
