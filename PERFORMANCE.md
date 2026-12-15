@@ -1,5 +1,44 @@
 # SHA-256 and signing performance
 
+## Passport Prime, clearing between signing stages, 2026-12-15
+
+Deferring scratch cleanup to major stages saved **18.021 ms (0.39%)**
+per SLH-DSA signature on KeyOS 1.5.0. The default keeps the more frequent
+wipes. The small saving would leave intermediate values live for longer.
+
+| Clearing policy | Median signing | Range | Runs |
+| --- | ---: | ---: | ---: |
+| Current code at `59848c19b` | 4.659 s | 4.657–4.698 s | 6 |
+| Major stages only | 4.641 s | 4.641–4.646 s | 6 |
+| Both policies together | 4.659 s | 4.656–4.667 s | 6 |
+
+One temporary release app rotated through all six orderings of the three
+variants. Each [round](tests/prime-clearing-2026-12-15.csv) used the same
+input for all three. The stage-only version won all six comparisons with
+the current code. The median paired saving was 18.113 ms. The third
+variant retained the existing wipes inside the same stage wrappers.
+Its median was within 0.1 ms of the current code, well within run variation.
+Use this run's 4.659 s baseline for the comparison. The 4.653 s result
+below used a different binary and fresh transactions.
+
+The benchmark used a synthetic 48-byte seed filled with `0x37`, balanced
+depth 8, context `Comparison` and alternating 32-byte messages filled with
+`0x05` or `0x09`. Only `shrincs_sign_cached` was timed. All three used the
+same public top-tree precomputation with partial caching and independent
+fault checks disabled. All 18 signatures verified and matched the 5,777-byte
+scalar fixtures exactly. The experimental code also passed the bit and
+byte SHA-256 suites on Passport. All three linked ARM implementations passed
+1,354 NIST results in every lane and compression mode in emulation.
+
+The stage-only variant removed explicit scratch wipes inside the hashes,
+chains and leaf batches. It cleared the working registers and 16 KiB of
+stack after cache authentication, message randomization, FORS, each of
+the five WOTS and authentication-path stages, and the full signing call.
+Key disposal and cleanup of failed signatures remained enabled. Emulator
+tests checked the stack bounds and register clearing at the new boundary.
+A fixed stack sweep cannot guarantee erasure of every copy, including
+caller-owned buffers or heap data. The experiment used no saved device key.
+
 ## Passport Prime, ARMv7 WOTS chains and FORS leaves, 2026-12-15
 
 The default build signed one SLH-DSA input in **4.653 s** on KeyOS 1.5.0
