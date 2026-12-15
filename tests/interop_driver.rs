@@ -77,21 +77,19 @@ fn reject_tampering(key: &Key, message: &[u8], ctx: &[u8], signature: &[u8]) {
 
 fn check_cache(key: &Key) {
     let Some(cache) = key.cache.as_ref() else { return };
-    let encoded = cache.to_bytes();
+    let encoded = cache.to_bytes(&key.secret).unwrap();
     assert_eq!(cache.len_bytes(), encoded.len());
-    let reloaded = TreeCache::from_bytes(&encoded, &key.public, key.structure).unwrap();
-    assert_eq!(reloaded.to_bytes(), encoded, "cache serialization round trip");
+    let reloaded = TreeCache::from_bytes(&encoded, &key.secret, key.structure).unwrap();
+    assert_eq!(reloaded.to_bytes(&key.secret).unwrap(), encoded, "cache serialization round trip");
     for offset in [0, 8, encoded.len() / 2, encoded.len() - 1] {
         let mut changed = encoded.clone();
         changed[offset] ^= 1;
         assert!(
-            TreeCache::from_bytes(&changed, &key.public, key.structure).is_err(),
+            TreeCache::from_bytes(&changed, &key.secret, key.structure).is_err(),
             "corrupt cache accepted at offset {offset}"
         );
     }
-    // A checksum alone cannot establish cache authenticity. Mutate a leaf,
-    // an internal node and the top-level root, then replace the public
-    // checksum. The tree-to-public-key validation must still reject them.
+    // A recomputed public SHA-256 checksum must never pass as a cache MAC.
     let header = 110;
     let stateful_leaf_bytes = (1usize << key.structure.depth) * 16;
     for offset in [header, header + stateful_leaf_bytes, encoded.len() - 33] {
@@ -101,20 +99,20 @@ fn check_cache(key: &Key) {
         let checksum = shrincs::sha256(&changed[..end]);
         changed[end..].copy_from_slice(&checksum);
         assert!(
-            TreeCache::from_bytes(&changed, &key.public, key.structure).is_err(),
+            TreeCache::from_bytes(&changed, &key.secret, key.structure).is_err(),
             "altered cache accepted after recomputing its checksum at offset {offset}"
         );
     }
-    assert!(TreeCache::from_bytes(&[], &key.public, key.structure).is_err());
-    assert!(TreeCache::from_bytes(&encoded[..encoded.len() - 1], &key.public, key.structure).is_err());
+    assert!(TreeCache::from_bytes(&[], &key.secret, key.structure).is_err());
+    assert!(TreeCache::from_bytes(&encoded[..encoded.len() - 1], &key.secret, key.structure).is_err());
     let mut extended = encoded.clone();
     extended.push(0);
-    assert!(TreeCache::from_bytes(&extended, &key.public, key.structure).is_err());
-    let mut wrong_public = key.public;
-    wrong_public[16] ^= 1;
-    assert!(TreeCache::from_bytes(&encoded, &wrong_public, key.structure).is_err());
+    assert!(TreeCache::from_bytes(&extended, &key.secret, key.structure).is_err());
+    let mut wrong_key = key.secret;
+    wrong_key[48] ^= 1;
+    assert!(TreeCache::from_bytes(&encoded, &wrong_key, key.structure).is_err());
     let wrong_structure = FxmssStructure::new(TreeShape::Balanced, key.structure.depth + 1).unwrap();
-    assert!(TreeCache::from_bytes(&encoded, &key.public, wrong_structure).is_err());
+    assert!(TreeCache::from_bytes(&encoded, &key.secret, wrong_structure).is_err());
 }
 
 fn main() {
@@ -143,8 +141,8 @@ fn main() {
                     let generated = shrincs::shrincs_keygen_cached(&seed, structure).unwrap();
                     assert_eq!(generated.seckey, secret, "cached keygen secret differs");
                     assert_eq!(generated.pubkey, public, "cached keygen public differs");
-                    let serialized = generated.cache.to_bytes();
-                    Some(TreeCache::from_bytes(&serialized, &public, structure).unwrap())
+                    let serialized = generated.cache.to_bytes(&secret).unwrap();
+                    Some(TreeCache::from_bytes(&serialized, &secret, structure).unwrap())
                 } else {
                     None
                 };

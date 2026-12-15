@@ -16,6 +16,7 @@ use crate::shrincs::{
 pub const CAPACITY: u32 = 256;
 pub const MAX_INPUTS: u32 = 64;
 pub const STATE_FILE: &str = "shrincs-bench-state-v1.bin";
+// Keep the path stable so the new format replaces legacy files in place.
 pub const CACHE_FILE: &str = "shrincs-bench-cache-v1.bin";
 pub const CONTEXT: &[u8] = b"SHRINCS benchmark v1";
 const STATE_MAGIC: &[u8; 8] = b"SHRBNCH1";
@@ -176,7 +177,35 @@ impl KeyRecord {
 
 pub struct Session {
     pub record: KeyRecord,
-    pub cache: TreeCache,
+    cache: Option<TreeCache>,
+}
+
+impl Session {
+    pub fn cache(&self) -> Option<&TreeCache> {
+        self.cache.as_ref()
+    }
+
+    /// A mismatched live session cannot tell whether the key or cache changed.
+    /// Discard all RAM entries and require a reload from durable state.
+    pub fn check_cache(&mut self) -> Result<(), String> {
+        if self.record.validate().is_err()
+            || !self
+                .cache
+                .as_ref()
+                .is_some_and(|c| c.check_key(&self.record.secret).is_ok())
+        {
+            self.cache = None;
+            return Err("Key or cache mismatch. Reopen the app to reload the saved key.".into());
+        }
+        Ok(())
+    }
+}
+
+fn save_cache(store: &impl Store, record: &KeyRecord, cache: &TreeCache) -> Result<(), String> {
+    let bytes = cache
+        .to_bytes(&record.secret)
+        .map_err(|e| format!("Cache binding failed: {e:?}"))?;
+    store.write(CACHE_FILE, &bytes)
 }
 
 /// RNG is supplied by the app, which uses the Passport TRNG through getrandom.
@@ -210,17 +239,19 @@ pub fn generate_session(
     };
     erase_secret(&mut generated.seckey);
     // Commit the key last. An interrupted generation cannot expose a key whose
-    // cache was never saved. An orphan cache is bound to its old public key.
-    store.write(CACHE_FILE, &generated.cache.to_bytes())?;
+    // cache was never saved. A leftover cache cannot authenticate under another key.
+    save_cache(store, &record, &generated.cache)?;
     record.save(store)?;
     Ok(Session {
         record,
-        cache: generated.cache,
+        cache: Some(generated.cache),
     })
 }
 
 pub fn load_session(store: &impl Store) -> Result<Option<Session>, String> {
     let Some(mut bytes) = store.read(STATE_FILE)? else {
+        // Power may have failed between the cache write and the key commit.
+        store.remove(CACHE_FILE)?;
         return Ok(None);
     };
     if bytes == RESET_RECORD {
@@ -235,10 +266,15 @@ pub fn load_session(store: &impl Store) -> Result<Option<Session>, String> {
     let saved_cache = store.read(CACHE_FILE)?;
     let cache = saved_cache
         .as_ref()
-        .and_then(|bytes| TreeCache::from_bytes(bytes, &record.public, structure()).ok());
+        .and_then(|bytes| TreeCache::from_bytes(bytes, &record.secret, structure()).ok());
     let cache = match cache {
         Some(cache) => cache,
         None => {
+            if saved_cache.is_some() {
+                // Also evict legacy files and any staged generations before a
+                // rebuild that might fail or be interrupted. Never erase state.
+                store.remove(CACHE_FILE)?;
+            }
             // A missing/corrupt public cache never resets state. Reconstruct it
             // using the saved key, and reject a root mismatch before saving.
             let mut seed: [u8; 48] = record.secret[..48].try_into().unwrap();
@@ -252,11 +288,14 @@ pub fn load_session(store: &impl Store) -> Result<Option<Session>, String> {
                     "Saved key roots do not match. Reset this benchmark to continue.".into(),
                 );
             }
-            store.write(CACHE_FILE, &rebuilt.cache.to_bytes())?;
+            save_cache(store, &record, &rebuilt.cache)?;
             rebuilt.cache
         }
     };
-    Ok(Some(Session { record, cache }))
+    Ok(Some(Session {
+        record,
+        cache: Some(cache),
+    }))
 }
 
 pub fn reset(store: &impl Store) -> Result<(), String> {
@@ -378,8 +417,11 @@ pub fn sign_transaction(
     }
     let started = Instant::now();
     let mut persistence_us = 0;
+    // Do not burn one-time slots for a key/cache mismatch.
+    session.check_cache()?;
+    let cache = session.cache.as_ref().ok_or("Missing tree cache.")?;
     #[cfg(feature = "partial-cache")]
-    let prior_entries = session.cache.cached_subtrees();
+    let prior_entries = cache.cached_subtrees();
     let reused_state =
         algorithm == Algorithm::Xmss && session.record.next_index < session.record.high_water;
     let first_index = if algorithm == Algorithm::Xmss {
@@ -403,7 +445,7 @@ pub fn sign_transaction(
             &session.record.secret,
             counter,
             None,
-            &session.cache,
+            cache,
         );
         signing_us = signing_us.saturating_add(micros(sign_started));
         let (signature, path) = signed.map_err(|e| {
@@ -445,7 +487,7 @@ pub fn sign_transaction(
         // either adds one new entry or reuses one already in RAM.
         #[cfg(feature = "partial-cache")]
         subtree_hits: if algorithm == Algorithm::SlhDsa {
-            transaction.input_count - (session.cache.cached_subtrees() - prior_entries)
+            transaction.input_count - (cache.cached_subtrees() - prior_entries)
         } else {
             0
         },

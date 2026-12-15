@@ -1,6 +1,9 @@
 # SHA-256 and signing performance
 
-## Passport Prime, ARMv7 assembly and WOTS, 2026-12-15
+## Passport Prime, ARMv7 assembly and WOTS at `59702f3be`, 2026-12-15
+
+The following device measurements predate the v2 cache authentication
+change. See [validation results](VALIDATION.md) for that change.
 
 With clearing enabled, the default signed one SLH-DSA input in **4.923 s**
 on KeyOS 1.5.0. That saves 881 ms (15.2%) over `1b9294d86` and 2.318 s

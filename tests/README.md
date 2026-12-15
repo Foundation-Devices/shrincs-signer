@@ -25,7 +25,7 @@ Coverage:
 - Empty messages, a multi-block message and a 255-byte context.
 - Byte-exact keys and signatures, verification in both directions.
 - Persisted cache reload, cached/uncached equality, corrupt/truncated/wrong-key
-  cache rejection, including node changes with a recomputed public checksum.
+  cache rejection, including attempts to substitute a public checksum for the MAC.
 - Altered message, context, either public-key root and signature rejection.
 - Invalid tree structures and oversized contexts.
 
@@ -88,6 +88,8 @@ including failures before and after a state write commits:
 ```sh
 rustc --edition=2021 --test -O tests/model_integration.rs -o /tmp/shrincs-model
 /tmp/shrincs-model integration:: --test-threads=1
+rustc --edition=2021 --test -O --cfg 'feature="partial-cache"' tests/model_integration.rs -o /tmp/shrincs-model-cache
+/tmp/shrincs-model-cache
 ```
 
 They cover independent input signatures, reserving the complete state range
@@ -96,3 +98,9 @@ restart, corrupted-cache rebuild without state reset, exhausted XMSS rejection,
 explicit test rewinds, RNG failure, uncertain key creation, and interrupted Reset.
 The source also includes the crypto and model unit tests. Omit the `integration::`
 filter to run those together.
+
+The key-change cases exercise both private seeds, a swapped file, failed
+removal, interrupted rebuild, orphan cleanup and v1 upgrade. The tests
+check that rebuilding never writes the key record, even with an exhausted
+or manually rewound index. The engine tests independently check HMAC test
+vectors and reject an altered node carrying a valid MAC.

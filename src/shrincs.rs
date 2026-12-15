@@ -1353,7 +1353,7 @@ mod partial {
                 FxmssStructure::new(TreeShape::Balanced, 8).unwrap(),
             )
             .unwrap();
-            let raw = key.cache.to_bytes();
+            let raw = key.cache.to_bytes(&key.seckey).unwrap();
             // These inputs select tree 176 at different leaves, 50 and 412.
             let sign = |cache: &TreeCache, i| {
                 shrincs_sign_cached(&[i; 32], b"Comparison", &key.seckey, None, None, cache)
@@ -1373,10 +1373,10 @@ mod partial {
                         .count(),
                     1
                 );
-                assert_eq!(key.cache.to_bytes(), raw);
+                assert_eq!(key.cache.to_bytes(&key.seckey).unwrap(), raw);
             }
             let mut restored =
-                TreeCache::from_bytes(&raw, &key.pubkey, key.cache.structure).unwrap();
+                TreeCache::from_bytes(&raw, &key.seckey, key.cache.structure).unwrap();
             assert!(restored.partial.iter().all(|s| s.get().is_none()));
             restored.stateless_nodes[176][0] ^= 1;
             assert_eq!(sign(&restored, 5), Err(ShrincsError::InvalidCache));
@@ -1988,13 +1988,39 @@ fn slh_dsa_verify(
 const CACHE_MAGIC: &[u8; 8] = b"SHRCCH02";
 const CACHE_SPEC: &[u8; 40] = b"4a01ad55578d83931ffa4b29f6a8931691725a12";
 const CACHE_HEADER_LEN: usize = 110;
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 pub const MAX_CACHED_BXMSS_DEPTH: u8 = 12;
+
+// SK.seed || SK.prf is the private half of the identity. The remaining
+// bytes are the public seed, both roots and the tree structure. Neither
+// the next XMSS index nor the high-water mark belongs to this identity.
+fn cache_owner(seckey: &[u8; SHRINCS_SECKEY_SIZE]) -> [u8; 32] {
+    hmac_sha256(
+        &seckey[..32],
+        &[b"SHRINCS cache owner v2\0", CACHE_SPEC, &seckey[32..]],
+    )
+}
+
+// The file header already contains the public seed, roots and structure.
+// Authenticate all bytes, including the version, spec ID and node counts.
+fn cache_mac(seckey: &[u8; SHRINCS_SECKEY_SIZE], body: &[u8]) -> [u8; 32] {
+    hmac_sha256(&seckey[..32], &[b"SHRINCS cache file v2\0", body])
+}
+
+fn tags_match(expected: &[u8; 32], actual: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= expected[i] ^ actual[i];
+    }
+    std::hint::black_box(diff) == 0
+}
 
 /// Complete BXMSS and top stateless XMSS trees, stored leaves-first by level.
 /// These nodes are public. Secret WOTS chain intermediates are never cached.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct TreeCache {
+    // Session-only tag. Never serialize it or retain the MAC key here.
+    owner: [u8; 32],
     pubkey: [u8; SHRINCS_PUBKEY_SIZE],
     structure: FxmssStructure,
     stateful_nodes: Vec<[u8; N]>,
@@ -2068,6 +2094,16 @@ fn append_cached_parents(
 }
 
 impl TreeCache {
+    pub(crate) fn check_key(&self, seckey: &[u8; SHRINCS_SECKEY_SIZE]) -> Result<(), ShrincsError> {
+        if self.pubkey != shrincs_pubkey_from_seckey(seckey)
+            || self.structure.to_bytes() != seckey[64..66]
+            || !tags_match(&cache_owner(seckey), &self.owner)
+        {
+            return Err(ShrincsError::InvalidCache);
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "partial-cache")]
     pub(crate) fn cached_subtrees(&self) -> u32 {
         self.partial
@@ -2084,7 +2120,7 @@ impl TreeCache {
         &self.stateless_nodes[level_offset(SPHX_XMSS_HEIGHT, level) + index]
     }
 
-    /// Encoded file size, including key binding, format header and checksum.
+    /// Encoded file size, including key binding, format header and MAC.
     pub fn len_bytes(&self) -> usize {
         CACHE_HEADER_LEN + (self.stateful_nodes.len() + self.stateless_nodes.len()) * N + 32
     }
@@ -2093,7 +2129,8 @@ impl TreeCache {
         (self.stateful_nodes.len() + self.stateless_nodes.len()) * N
     }
 
-    pub fn to_bytes(&self) -> Vec<u8> {
+    pub fn to_bytes(&self, seckey: &[u8; SHRINCS_SECKEY_SIZE]) -> Result<Vec<u8>, ShrincsError> {
+        self.check_key(seckey)?;
         let mut bytes = Vec::with_capacity(self.len_bytes());
         bytes.extend_from_slice(CACHE_MAGIC);
         bytes.extend_from_slice(&CACHE_VERSION.to_le_bytes());
@@ -2105,20 +2142,19 @@ impl TreeCache {
         for node in self.stateful_nodes.iter().chain(&self.stateless_nodes) {
             bytes.extend_from_slice(node);
         }
-        bytes.extend_from_slice(&sha256(&bytes));
-        bytes
+        bytes.extend_from_slice(&cache_mac(seckey, &bytes));
+        Ok(bytes)
     }
 
-    /// Validate the whole tree to the separately stored public key. The SHA-256
-    /// checksum detects transport corruption; recomputing every parent hash is
-    /// what binds all cached nodes to the trusted public roots. Leaf WOTS keygen
-    /// is deliberately unnecessary, making restarts cheap.
+    /// Authenticate the file under the current private key, then independently
+    /// recompute every parent up to the public roots in the saved key.
     pub fn from_bytes(
         bytes: &[u8],
-        pubkey: &[u8; SHRINCS_PUBKEY_SIZE],
+        seckey: &[u8; SHRINCS_SECKEY_SIZE],
         structure: FxmssStructure,
     ) -> Result<Self, ShrincsError> {
         Self::check_structure(structure)?;
+        let pubkey = shrincs_pubkey_from_seckey(seckey);
         let sf_count = cache_node_count(structure.depth as usize);
         let sl_count = cache_node_count(SPHX_XMSS_HEIGHT);
         let expected_len = CACHE_HEADER_LEN + (sf_count + sl_count) * N + 32;
@@ -2127,11 +2163,15 @@ impl TreeCache {
             || bytes[8..12] != CACHE_VERSION.to_le_bytes()
             || &bytes[12..52] != CACHE_SPEC
             || bytes[52..54] != structure.to_bytes()
-            || &bytes[54..102] != pubkey
+            || bytes[52..54] != seckey[64..66]
+            || bytes[54..102] != pubkey
             || bytes[102..106] != (sf_count as u32).to_le_bytes()
             || bytes[106..110] != (sl_count as u32).to_le_bytes()
-            || bytes[expected_len - 32..] != sha256(&bytes[..expected_len - 32])
         {
+            return Err(ShrincsError::InvalidCache);
+        }
+        let (body, tag) = bytes.split_at(expected_len - 32);
+        if !tags_match(&cache_mac(seckey, body), tag.try_into().unwrap()) {
             return Err(ShrincsError::InvalidCache);
         }
         let split = CACHE_HEADER_LEN + sf_count * N;
@@ -2141,7 +2181,8 @@ impl TreeCache {
                 .collect()
         };
         let cache = Self {
-            pubkey: *pubkey,
+            owner: cache_owner(seckey),
+            pubkey,
             structure,
             stateful_nodes: decode(&bytes[CACHE_HEADER_LEN..split]),
             stateless_nodes: decode(&bytes[split..expected_len - 32]),
@@ -2238,6 +2279,7 @@ pub fn shrincs_keygen_cached(
     seckey[66..82].copy_from_slice(sf_nodes.last().unwrap());
     let pubkey = shrincs_pubkey_from_seckey(&seckey);
     let cache = TreeCache {
+        owner: cache_owner(&seckey),
         pubkey,
         structure,
         stateful_nodes: sf_nodes,
@@ -2369,11 +2411,8 @@ pub fn shrincs_sign_cached(
     opt_rand: Option<&[u8; N]>,
     cache: &TreeCache,
 ) -> Result<(Vec<u8>, SignaturePath), ShrincsError> {
-    let structure = FxmssStructure::from_bytes([seckey[64], seckey[65]])?;
-    if cache.pubkey != shrincs_pubkey_from_seckey(seckey) || cache.structure != structure {
-        return Err(ShrincsError::InvalidCache);
-    }
-    if state_ctr.is_some() && shrincs_sf_leaf_select(structure, state_ctr).is_none() {
+    cache.check_key(seckey)?;
+    if state_ctr.is_some() && shrincs_sf_leaf_select(cache.structure, state_ctr).is_none() {
         return Err(ShrincsError::StateExhausted);
     }
     shrincs_sign_impl(message, ctx, seckey, state_ctr, opt_rand, Some(cache))
@@ -2710,13 +2749,45 @@ mod tests {
     }
 
     #[test]
+    fn cache_tags_match_independent_hmac_sha256() {
+        // Python hmac.digest on the same synthetic byte sequence and labels.
+        let secret = std::array::from_fn(|i| i as u8);
+        assert_eq!(
+            to_hex(&cache_owner(&secret)),
+            "890b1dcc6ec03ee325da797a7d00a2300da2fd708fb1e69a4d8f6a18119c9e8c"
+        );
+        assert_eq!(
+            to_hex(&cache_mac(&secret, b"example body")),
+            "198b2e06ad3878fe43df8ac510eeb7c84a26ba7c2da721faa96620a6fea89934"
+        );
+    }
+
+    #[test]
     fn cache_roundtrip_binds_every_node_and_has_expected_size() {
         let structure = FxmssStructure::new(TreeShape::Balanced, 8).unwrap();
         let generated = shrincs_keygen_cached(&[0x81; 48], structure).unwrap();
         assert_eq!(generated.cache.payload_bytes(), 24544);
         assert_eq!(generated.cache.len_bytes(), 24686);
-        let bytes = generated.cache.to_bytes();
-        let decoded = TreeCache::from_bytes(&bytes, &generated.pubkey, structure).unwrap();
+        let bytes = generated.cache.to_bytes(&generated.seckey).unwrap();
+        let decoded = TreeCache::from_bytes(&bytes, &generated.seckey, structure).unwrap();
+        // Neither private seed is present in the embedded public key. Reject
+        // a substitution even when all public fields and tree nodes match.
+        for offset in [0, 15, 16, 31] {
+            let mut other = generated.seckey;
+            other[offset] ^= 1;
+            assert_eq!(shrincs_pubkey_from_seckey(&other), generated.pubkey);
+            assert!(matches!(
+                TreeCache::from_bytes(&bytes, &other, structure),
+                Err(ShrincsError::InvalidCache)
+            ));
+            assert_eq!(decoded.to_bytes(&other), Err(ShrincsError::InvalidCache));
+            for index in [Some(0), None] {
+                assert_eq!(
+                    shrincs_sign_cached(b"x", b"", &other, index, None, &decoded),
+                    Err(ShrincsError::InvalidCache)
+                );
+            }
+        }
         for counter in [0, 127, 255] {
             let cached = shrincs_sign_cached(
                 b"cache-test",
@@ -2744,10 +2815,11 @@ mod tests {
         let mut tampered = bytes;
         tampered[CACHE_HEADER_LEN + N * 7] ^= 1;
         let end = tampered.len() - 32;
-        let checksum = sha256(&tampered[..end]);
-        tampered[end..].copy_from_slice(&checksum);
+        // Even authenticated bytes must reconstruct the trusted roots.
+        let tag = cache_mac(&generated.seckey, &tampered[..end]);
+        tampered[end..].copy_from_slice(&tag);
         assert!(matches!(
-            TreeCache::from_bytes(&tampered, &generated.pubkey, structure),
+            TreeCache::from_bytes(&tampered, &generated.seckey, structure),
             Err(ShrincsError::InvalidCache)
         ));
     }

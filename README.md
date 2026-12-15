@@ -115,17 +115,28 @@ not a claim to implement a standardized FIPS-205 parameter set.
 | Stored secret key | 82 bytes |
 | Public stateful-tree nodes | 8,176 bytes |
 | Public stateless top-tree nodes | 16,368 bytes |
-| Cache file including binding/header/checksum | 24,686 bytes |
+| Cache file including header and HMAC-SHA-256 | 24,686 bytes |
 
 The saved top-level stateless tree is reused across **all** SLH-DSA signatures
 under the key. This avoids regenerating that tree during signing. The other
 stateless trees are computed for the actual input message. The SHA-256 midstate
 for `pk_seed || zero[48]` is also reused during hashing.
 
-The cache contains public nodes, not expanded secret Winternitz chains. Its
-format is versioned and bound to the full public key and tree structure. Loading
-checks the checksum, node relationships and roots. A missing or damaged cache
-is rebuilt from the saved key without changing the XMSS counter.
+The cache holds public nodes only. Each [XMSS node](https://github.com/SHRINCS/shrincs-bip/blob/4a01ad55578d83931ffa4b29f6a8931691725a12/SHRINCS.md#xmss_node)
+is fixed by the tree seeds, parameters and address. A new message selects
+nodes from these trees. Advancing the XMSS counter leaves the nodes valid.
+
+Cache format v2 authenticates the entire file with HMAC-SHA-256 under the
+two private seed fields. The header covers the public key, tree structure
+and specification revision. The loader also checks every parent and both
+public roots. An old-format, foreign or damaged cache is removed and rebuilt
+from the saved key. A rebuild must reproduce the saved roots. Failure stops
+signing and leaves the saved key, next index and high-water mark unchanged.
+
+A separate in-memory HMAC binds the session cache to the complete key.
+Changing either private seed invalidates the cache even if the public key
+is unchanged. A mismatch drops the session's cached trees and requires
+reopening the app before signing or editing the XMSS index.
 
 The optional `partial-cache` feature retains public subtree roots in RAM
 for the current key. It learns one of the 512 trees directly below the top
@@ -147,6 +158,8 @@ choices, transferable Bitcoin optimizations and remaining device measurements.
 
 The key and counter use `shrincs-bench-state-v1.bin` in encrypted, app-private
 `AppData`. Public precomputation uses `shrincs-bench-cache-v1.bin` alongside it.
+The cache filename stays the same across the v2 upgrade. The first open
+rebuilds a legacy file once without changing the key record format.
 The SDK's `durable_file_read/write/remove` APIs handle staged file generations.
 
 Before an N-input XMSS signing operation, the app durably reserves **all N

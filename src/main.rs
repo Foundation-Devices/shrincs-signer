@@ -107,8 +107,8 @@ fn sync_ui(ui: &AppWindow, controller: &Controller) {
         state.set_keygen_xmss(model::format_time(record.times.xmss_us).into());
         state.set_keygen_slh(model::format_time(record.times.slh_us).into());
         state.set_keygen_total(model::format_time(record.times.total_us).into());
-        state
-            .set_cache_size(format!("{:.1} KiB", session.cache.len_bytes() as f64 / 1024.0).into());
+        let cache_bytes = session.cache().map_or(0, shrincs::TreeCache::len_bytes);
+        state.set_cache_size(format!("{:.1} KiB", cache_bytes as f64 / 1024.0).into());
         state.set_xmss_available(
             controller.transaction.as_ref().is_some_and(|tx| {
                 tx.input_count <= model::CAPACITY.saturating_sub(record.next_index)
@@ -361,7 +361,7 @@ fn app_main(cx: AppContext, ui: AppWindow) {
                     algorithm.label(), result.input_count, result.signing_us, result.verification_us,
                     result.persistence_us, result.total_us, result.signature_bytes(), backend_label());
                 #[cfg(feature = "partial-cache")]
-                log::info!("SHRINCS_CACHE,hits={},entries={}", result.subtree_hits, session.cache.cached_subtrees());
+                log::info!("SHRINCS_CACHE,hits={},entries={}", result.subtree_hits, session.cache().map_or(0, shrincs::TreeCache::cached_subtrees));
                 if algorithm == Algorithm::SlhDsa { controller.last_slh = Some(result.signing_us); }
                 else { controller.last_xmss = Some(result.signing_us); }
                 controller.result = Some(result);
@@ -423,7 +423,9 @@ fn app_main(cx: AppContext, ui: AppWindow) {
             run_job(&ui, controller.clone(), filesystem.clone(), "Saving XMSS state", "Writing the new index to app storage", move |controller, store, _| {
                 if controller.storage_blocked { return Err("Storage is unavailable. Reopen the app or Reset to continue.".into()); }
                 let index = u32::try_from(index).map_err(|_| "Index must be positive or zero.")?;
-                if let Err(error) = controller.session.as_mut().ok_or("Create a key first.")?.record.set_index(store, index) {
+                let session = controller.session.as_mut().ok_or("Create a key first.")?;
+                session.check_cache()?;
+                if let Err(error) = session.record.set_index(store, index) {
                     controller.storage_blocked = true;
                     return Err(format!("The index write could not be confirmed. Reopen the app to reload its saved state, or Reset. {error}"));
                 }
