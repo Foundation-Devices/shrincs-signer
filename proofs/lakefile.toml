@@ -1,0 +1,21 @@
+name = "passport-proofs"
+version = "0.1.0"
+defaultTargets = ["Passport"]
+
+[[require]]
+name = "lean-shrincs"
+git = "https://github.com/bitccoli/lean-SHRINCS.git"
+rev = "82ad6d159ac51a0f2dd05a606b1d7d77a350ded6"
+
+[[require]]
+name = "fips-pub-180-4"
+git = "https://github.com/remix7531/fips-180-4-lean.git"
+rev = "f30e5e23f296e4fe41fa63a0d75cf0c447ec1b36"
+
+[[lean_lib]]
+name = "Passport"
+leanOptions = { warningAsError = true }
+
+[[lean_exe]]
+name = "passportInterop"
+root = "Interop"
