@@ -1393,47 +1393,23 @@ fn fors_sk_gen(
     mid.hash_adrs_short(&adrs, sk_seed)
 }
 
-/// Computes one FORS tree root + auth path + secret preimage for `target_leaf` in a single pass.
-fn fors_tree_sign_and_root(
-    sk_seed: &[u8; N],
-    mid: &PkSeedMidstate,
-    layer: u8,
-    tree_address: u64,
-    keypair_index: u32,
-    tree_i: u32,
-    target_local_leaf: u32,
-) -> ([u8; N], [[u8; N]; SPHX_FORS_HEIGHT], [u8; N]) {
-    if cfg!(all(
-        any(target_arch = "arm", target_arch = "aarch64"),
-        target_feature = "neon",
-        not(feature = "force-scalar")
-    )) {
-        return fors_tree_sign_and_root4(
-            sk_seed,
-            mid,
-            layer,
-            tree_address,
-            keypair_index,
-            tree_i,
-            target_local_leaf,
-        );
-    }
-    fors_tree_sign_and_root_scalar(
-        sk_seed,
-        mid,
-        layer,
-        tree_address,
-        keypair_index,
-        tree_i,
-        target_local_leaf,
-    )
-}
+#[cfg(not(all(
+    any(target_arch = "arm", target_arch = "aarch64"),
+    target_feature = "neon",
+    not(feature = "force-scalar")
+)))]
+use self::fors_tree_sign_and_root_scalar as fors_tree_sign_and_root;
 
 /// Level-at-a-time FORS treehash vectorizes both leaf and parent hashes. The
 /// temporary heap buffer contains at most 8,192 public nodes (128 KiB), and is
 /// reduced in place after each level. Only four secret preimages are live at
 /// once. This materially benefits the stateless path on ARMv7 NEON.
-fn fors_tree_sign_and_root4(
+#[cfg(all(
+    any(target_arch = "arm", target_arch = "aarch64"),
+    target_feature = "neon",
+    not(feature = "force-scalar")
+))]
+fn fors_tree_sign_and_root(
     sk_seed: &[u8; N],
     mid: &PkSeedMidstate,
     layer: u8,
@@ -1444,77 +1420,42 @@ fn fors_tree_sign_and_root4(
 ) -> ([u8; N], [[u8; N]; SPHX_FORS_HEIGHT], [u8; N]) {
     let leaf_count = 1usize << SPHX_FORS_HEIGHT;
     let base = tree_i * leaf_count as u32;
-    let mut nodes = Vec::with_capacity(leaf_count);
-    let mut selected_secret = [0u8; N];
-    for first in (0..leaf_count).step_by(4) {
-        let mut addresses = std::array::from_fn(|lane| {
-            pack_adrs(
+    let prf = pack_adrs(layer, tree_address, SL_FORS_PRF, keypair_index, 0, 0);
+    let tree = pack_adrs(layer, tree_address, SL_FORS_TREE, keypair_index, 0, 0);
+    let mut auth = [[0u8; N]; SPHX_FORS_HEIGHT];
+    let mut nodes = neon::fors_subtrees(
+        &mid.state,
+        &prf,
+        &tree,
+        sk_seed,
+        base,
+        target_local_leaf,
+        &mut auth,
+    );
+    for level in SPHX_FORS_HEIGHT - 2..SPHX_FORS_HEIGHT {
+        auth[level] = nodes[((target_local_leaf as usize) >> level) ^ 1];
+        for i in 0..(1 << (SPHX_FORS_HEIGHT - level - 1)) {
+            let address = pack_adrs(
                 layer,
                 tree_address,
-                SL_FORS_PRF,
+                SL_FORS_TREE,
                 keypair_index,
-                0,
-                base + (first + lane) as u32,
-            )
-        });
-        let mut preimages = mid.hash_adrs_short4(&addresses, [sk_seed; 4]);
-        if (first..first + 4).contains(&(target_local_leaf as usize)) {
-            selected_secret = preimages[target_local_leaf as usize - first];
+                (level + 1) as u32,
+                (base >> (level + 1)) + i as u32,
+            );
+            nodes[i] = mid.hash_adrs_short(&address, nodes[2 * i..2 * i + 2].as_flattened());
         }
-        for address in &mut addresses {
-            address[9] = SL_FORS_TREE;
-        }
-        let leaves = mid.hash_adrs_short4(&addresses, preimages.each_ref());
-        wipe(&mut preimages, [0; N]);
-        nodes.extend_from_slice(&leaves);
     }
-    let mut auth = [[0u8; N]; SPHX_FORS_HEIGHT];
-    for level in 0..SPHX_FORS_HEIGHT {
-        auth[level] = nodes[((target_local_leaf as usize) >> level) ^ 1];
-        let parent_count = nodes.len() / 2;
-        let mut first = 0;
-        while first < parent_count {
-            if first + 4 <= parent_count {
-                let addresses = std::array::from_fn(|lane| {
-                    pack_adrs(
-                        layer,
-                        tree_address,
-                        SL_FORS_TREE,
-                        keypair_index,
-                        (level + 1) as u32,
-                        (base >> (level + 1)) + (first + lane) as u32,
-                    )
-                });
-                let children: [[u8; 2 * N]; 4] = std::array::from_fn(|lane| {
-                    let mut pair = [0u8; 2 * N];
-                    pair[..N].copy_from_slice(&nodes[(first + lane) * 2]);
-                    pair[N..].copy_from_slice(&nodes[(first + lane) * 2 + 1]);
-                    pair
-                });
-                let parents = mid.hash_adrs_short4(&addresses, children.each_ref());
-                // The inputs for the whole batch were copied before writing
-                // any parent, so this in-place reduction never overwrites an
-                // unread child.
-                nodes[first..first + 4].copy_from_slice(&parents);
-                first += 4;
-            } else {
-                let mut children = [0u8; 2 * N];
-                children[..N].copy_from_slice(&nodes[first * 2]);
-                children[N..].copy_from_slice(&nodes[first * 2 + 1]);
-                let address = pack_adrs(
-                    layer,
-                    tree_address,
-                    SL_FORS_TREE,
-                    keypair_index,
-                    (level + 1) as u32,
-                    (base >> (level + 1)) + first as u32,
-                );
-                nodes[first] = mid.hash_adrs_short(&address, &children);
-                first += 1;
-            }
-        }
-        nodes.truncate(parent_count);
-    }
+    // Derive only the selected preimage again. This extra PRF per tree
+    // keeps the other 8,191 preimages inside the fused batches.
+    let selected_secret = fors_sk_gen(
+        sk_seed,
+        mid,
+        layer,
+        tree_address,
+        keypair_index,
+        base + target_local_leaf,
+    );
     (selected_secret, auth, nodes[0])
 }
 
@@ -2472,14 +2413,23 @@ mod tests {
         }
     }
 
+    #[cfg(all(
+        any(target_arch = "arm", target_arch = "aarch64"),
+        target_feature = "neon",
+        not(feature = "force-scalar")
+    ))]
     #[test]
     fn parallel_fors_tree_matches_scalar_stack_treehash() {
         let seed = [0xa5; N];
         let mid = PkSeedMidstate::new(&[0x59; N]);
-        for (tree, target) in [(0, 0), (3, 4096), (9, 8191)] {
+        // Global indices 65,535 and 65,536 split across address words
+        // in trees seven and eight. Exercise all four lanes and both sides
+        // of each subtree, comparing the preimage, full path and root.
+        let targets = [0, 1, 2, 4096, 4095, 0x1555, 0x0aaa, 8191, 0, 8191];
+        for (tree, target) in (0..SPHX_FORS_COUNT as u32).zip(targets) {
             let scalar =
                 fors_tree_sign_and_root_scalar(&seed, &mid, 0, 0x123456789, 511, tree, target);
-            let batched = fors_tree_sign_and_root4(&seed, &mid, 0, 0x123456789, 511, tree, target);
+            let batched = fors_tree_sign_and_root(&seed, &mid, 0, 0x123456789, 511, tree, target);
             assert_eq!(scalar, batched);
         }
     }

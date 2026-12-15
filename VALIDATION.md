@@ -1,6 +1,72 @@
 # Validation record
 
-## 2026-12-15 signing experiments
+## 2026-12-15 SHA-256 and FORS optimizations
+
+The [test instructions](tests/README.md) cover the host comparisons.
+The signed releases use the same engine source. The checked package enables
+`fault-checks` in a separate copy of the app. Both package contents matched
+the staged files, and both signed manifests matched the files read back from
+Passport Prime on KeyOS 1.5.0.
+
+| Archive | SDK app hash |
+| --- | --- |
+| `shrincs-signer.app` | `12c8b220b129e743337ea4bd4e1396e029c27d822d61803ea942c69b6e4f5446` |
+| `shrincs-signer-checked.app` | `ec90ed5f5000b7616387114eb3e989e8a02619323cc5942c860f9e499eb190c2` |
+
+### Hash checks
+
+The [NIST SHA-256 CAVP vectors](https://csrc.nist.gov/projects/cryptographic-algorithm-validation-program/secure-hashing)
+passed on AArch64 NEON, forced scalar and ARMv7 NEON on Prime. The byte suite
+contains 65 short messages, 64 long messages and 100 Monte Carlo checkpoints.
+The bit suite contains 513 short messages, 512 long messages and 100 checkpoints.
+These are developer tests and confer no NIST certification.
+
+The scalar digest matched all 1,354 expected results. Each lane of the
+four-way final-block routine matched the first 16 bytes of the scalar digest
+for all 1,154 messages and all 200,000 Monte Carlo steps. The test supplies
+partial-byte padding and uses the scalar chaining state for earlier blocks.
+Python `hashlib` independently reproduced all 200 Monte Carlo checkpoints.
+Separate host streaming checks matched `hashlib` for a million `a` bytes and
+a 1 GiB message crossing the 32-bit bit-count boundary.
+
+### Signature checks
+
+- The standalone model and engine tests passed in four configurations.
+  NEON passed 23 tests and forced scalar passed 22. With fault checks
+  enabled, they passed 25 and 24 respectively. The extra NEON test compares
+  the selected preimage, path and root against scalar treehash for all ten
+  FORS trees, including global leaf indices 65,535 and 65,536.
+- The [SHRINCS v0.2.0 reference](https://github.com/SHRINCS/shrincs-bip/tree/4a01ad55578d83931ffa4b29f6a8931691725a12)
+  matched 4 keys and 16 signatures byte for byte. Verification in both
+  directions, tampering, cache checks and exhaustion cases passed.
+- On the host, the previous default (`6b207688c`), new default, checked
+  and forced scalar builds returned identical public keys and complete
+  SLH-DSA signatures on 22 different inputs including warm-up. The previous
+  default, new default and forced scalar builds also agreed for all 256
+  balanced depth-8 XMSS indices. Every signature verified.
+- A temporary validation app on Prime ran the hash vectors and checked
+  8,465 bytes against the previous forced scalar engine. The comparison
+  covered a 48-byte public key, four XMSS signatures at indices 0, 1, 127
+  and 255, and one SLH-DSA signature. It used a separate deterministic test
+  key. The validation code and fixtures are absent from the release apps.
+- Each release and the scalar comparison app signed three times on Prime.
+  All nine 5,777-byte signatures verified. The saved XMSS counter stayed at
+  13 of 256. The default release was installed last. The [raw measurements](tests/prime-optimization-2026-12-15.csv)
+  and [comparison](PERFORMANCE.md) use the app's internal timers because
+  signing outlasts the USB tap acknowledgement timeout.
+
+### ARMv7 stack checks
+
+For each linked release, a Cortex-A7 emulator ran the generic four-lane
+compressor, fused WOTS chains and fused FORS leaves. For each routine,
+24 batches of four results matched Python `hashlib`. Each batch also ran
+with changed payload or seed bytes. The sampled 4 KiB below the entry stack
+pointer was identical after each pair of calls. An earlier candidate left
+one varying vector in each routine and was discarded. These checks cover
+the tested builds and inputs only. They cannot prove erasure of every
+compiler-generated copy, register or caller frame.
+
+## Earlier 2026-12-15 experiments at `6b207688c`
 
 | Check | Result |
 | --- | --- |
@@ -34,7 +100,7 @@ intermediate clearing-only build (app hash
 `5cfabf3463a95336c29975678704d5489d344c894b292f3bf4a0f00b0f4a2150`)
 ran second, followed by the checked build and the optimized default. Each
 signed manifest read back from the device matched its staged file byte for
-byte. The optimized default remains installed.
+byte. The optimized default was installed last in that comparison.
 
 Each build reused the saved key and public cache, with a fresh one-input
 synthetic transaction per launch and three separate signing operations.

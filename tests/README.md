@@ -34,6 +34,34 @@ private state files. Its elapsed durations are test-run durations, not Passport
 performance measurements. Running on x86 tests the portable backend. Execute
 the corresponding tests on ARM hardware to validate and benchmark NEON.
 
+## SHA-256 and signer comparisons
+
+```sh
+python3 tools/check_sha256.py
+python3 tools/check_sha256.py --force-scalar
+python3 tools/bench_signing.py --scalar --fault-checks --rounds 21
+python3 tools/bench_signing.py --scalar --xmss --rounds 255
+```
+
+The SHA-256 runner downloads the byte and bit archives from
+[NIST CAVP](https://csrc.nist.gov/projects/cryptographic-algorithm-validation-program/secure-hashing)
+and checks their pinned hashes. For offline use, pass both
+`--byte-zip shabytetestvectors.zip` and `--bit-zip shabittestvectors.zip`.
+The runner stages an isolated copy of the signer and the test fixture under
+`target/`. Partial bytes use test-only padding. No vectors ship in the app.
+
+The suite checks the complete scalar digest against 1,154 short and long
+messages and 200 Monte Carlo checkpoints. Python independently reproduces
+the checkpoints. Each of the four lanes must return the scalar digest's
+first 16 bytes for every message and all 200,000 Monte Carlo steps. The
+signer uses SIMD only for the final block of these tests. Earlier blocks
+use the full scalar chaining state.
+
+The timing harness compares complete public keys and signatures and verifies
+each signature outside the timer. Add `--baseline /path/to/app` to include
+an older checkout. The XMSS run uses a synthetic key and covers all 256
+indices including the warm-up. It never accesses device state.
+
 ## Application model integration tests
 
 These checks use the real cryptographic engine and an injected storage medium,

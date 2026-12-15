@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Foundation Devices, Inc. <hello@foundation.xyz>
 # SPDX-License-Identifier: MIT
-"""Time cached single-input SLH-DSA signing on the host using only synthetic keys."""
+"""Compare cached signing on the host using synthetic keys and fresh inputs."""
 
 import argparse
 from contextlib import ExitStack
@@ -27,12 +27,14 @@ fn main() {
     let tree = FxmssStructure::new(TreeShape::Balanced, 8).unwrap();
     let key = shrincs_keygen_cached(&[0x37; 48], tree).unwrap();
     let ctx = b"SHRINCS benchmark v1";
-    for line in io::stdin().lock().lines() {
+    let stateful = std::env::args().nth(1).as_deref() == Some("--xmss");
+    for (index, line) in io::stdin().lock().lines().enumerate() {
         let digest = sha256(line.unwrap().as_bytes());
+        let counter = stateful.then_some(index as u64);
         let start = Instant::now();
-        let (sig, path) = shrincs_sign_cached(&digest, ctx, &key.seckey, None, None, &key.cache).unwrap();
+        let (sig, path) = shrincs_sign_cached(&digest, ctx, &key.seckey, counter, None, &key.cache).unwrap();
         let elapsed = start.elapsed().as_nanos();
-        assert_eq!(path, SignaturePath::Stateless);
+        assert_eq!(matches!(path, SignaturePath::Stateful { .. }), stateful);
         assert!(shrincs_verify(&digest, &sig, ctx, &key.pubkey));
         println!("{elapsed} {:02x?} {:02x?}", key.pubkey, sig);
         io::stdout().flush().unwrap();
@@ -54,10 +56,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", type=Path, help="standalone app or src folder, or restored source ZIP")
     parser.add_argument("--fault-checks", action="store_true", help="also time current with fault checks")
+    parser.add_argument("--scalar", action="store_true", help="also compare with the portable scalar signer")
+    parser.add_argument("--xmss", action="store_true", help="use a different synthetic XMSS index for each input")
     parser.add_argument("--rounds", type=int, default=9, help="measured rounds after one warm-up")
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("--rounds must be positive")
+    if args.xmss and args.rounds > 255:
+        parser.error("the depth-8 key has 256 indices including the warm-up")
+    if args.xmss and args.fault_checks:
+        parser.error("independent WOTS-TW checks apply only to stateless signing")
 
     with tempfile.TemporaryDirectory(prefix="shrincs-bench-") as directory, ExitStack() as stack:
         temp = Path(directory)
@@ -68,6 +76,8 @@ def main():
         variants.append(("current", current, []))
         if args.fault_checks:
             variants.append(("checked", current, ["--cfg", 'feature="fault-checks"']))
+        if args.scalar:
+            variants.append(("scalar", current, ["--cfg", 'feature="force-scalar"']))
 
         workers = []
         times = {}
@@ -77,7 +87,8 @@ def main():
             binary = temp / name
             subprocess.run([os.getenv("RUSTC", "rustc"), "--edition=2021", "-O", *flags,
                             driver, "-o", binary], check=True)
-            worker = subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            command = [binary, "--xmss"] if args.xmss else [binary]
+            worker = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
             workers.append((name, stack.enter_context(worker)))
             times[name] = []
 
@@ -91,14 +102,16 @@ def main():
                     raise RuntimeError(f"{name} failed on input {i}")
                 outputs.add(result)
                 if i:
-                    times[name].append(int(elapsed) / 1e6)
+                    times[name].append(int(elapsed) / (1e3 if args.xmss else 1e6))
             if len(outputs) != 1:
                 raise RuntimeError(f"Public key or signature mismatch on input {i}")
             workers.append(workers.pop(0))
 
-    print(f"Verified all signatures. Host signing times over {args.rounds} measured rounds")
+    path = "XMSS" if args.xmss else "SLH-DSA"
+    print(f"Verified all {path} signatures. Host signing times over {args.rounds} measured rounds")
+    unit = "µs" if args.xmss else "ms"
     for name, samples in times.items():
-        print(f"{name:10} median {median(samples):.2f} ms, range {min(samples):.2f}–{max(samples):.2f} ms")
+        print(f"{name:10} median {median(samples):.2f} {unit}, range {min(samples):.2f}–{max(samples):.2f} {unit}")
 
 
 if __name__ == "__main__":
