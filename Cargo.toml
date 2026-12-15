@@ -1,0 +1,38 @@
+# SPDX-FileCopyrightText: 2026 Foundation Devices, Inc. <hello@foundation.xyz>
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "shrincs-signer"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace]
+exclude = [".foundation-sdk"]
+
+[features]
+default = []
+force-scalar = []
+
+[dependencies]
+getrandom = "0.2"
+log = "0.4"
+log-server = { package = "xous-api-log", path = ".foundation-sdk/current/lib/keyos/xous/api/log" }
+server = { path = ".foundation-sdk/current/lib/keyos/server" }
+slint-keyos-platform = { path = ".foundation-sdk/current/lib/keyos/slint-keyos-platform/runtime" }
+foundation-themes = { path = ".foundation-sdk/current/lib/keyos/sdk/crates/foundation-themes" }
+
+[build-dependencies]
+slint-keyos-platform-build = { path = ".foundation-sdk/current/lib/keyos/slint-keyos-platform/build" }
+
+[profile.release]
+strip = false
+lto = "thin"
+codegen-units = 1
+
+# The current SDK routes all three supported getrandom versions to Passport's TRNG.
+[patch.crates-io]
+getrandom-0-2 = { package = "getrandom", path = ".foundation-sdk/current/lib/keyos/imports/getrandom/0.2" }
+getrandom-0-3 = { package = "getrandom", path = ".foundation-sdk/current/lib/keyos/imports/getrandom/0.3" }
+getrandom-0-4 = { package = "getrandom", path = ".foundation-sdk/current/lib/keyos/imports/getrandom/0.4" }

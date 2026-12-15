@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: 2026 Foundation Devices, Inc. <hello@foundation.xyz>
+# SPDX-License-Identifier: MIT
+
+[gui-app]
+"os/fs" = [
+    "OpenDirMessage", "OpenFileMessage", "CloseFile", "CloseDir",
+    "ReadFile", "NextEntry", "MapFileMessage", "GetMetadata",
+]
+"os/gui-server" = [
+    "RegisterAppMessage", "RequestRedraw", "AnimateNextFrame", "SubmitFrame",
+    "UpdateKeyboard", "HideKeyboard", "Navigate", "GetPendingNavRequest",
+    "FinishResponse", "NavigationCancel",
+]
+"os/settings" = [
+    "GetSystemTheme", "SubscribeSystemTheme", "GetDebugTouch", "SubscribeDebugTouch",
+]
+
+[signer-storage]
+"os/fs" = [
+    "OpenFileMessage", "CloseFile", "ReadFile", "SeekFile", "WriteFile",
+    "TruncateFile", "Flush", "Rename", "Remove",
+]

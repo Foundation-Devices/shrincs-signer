@@ -1,0 +1,156 @@
+{
+  "reference": "https://github.com/SHRINCS/shrincs-bip",
+  "reference_commit": "4a01ad55578d83931ffa4b29f6a8931691725a12",
+  "cases": [
+    {
+      "tree": "balanced-3",
+      "case": "first-empty",
+      "counter": 0,
+      "signature_bytes": 580,
+      "signature_sha256": "f4e11440a2d7a61675a65ecaa3b5468dfc54d91140c49bc2eadb0b92ed3c33a4",
+      "check_seconds": 0.017
+    },
+    {
+      "tree": "balanced-3",
+      "case": "middle",
+      "counter": 3,
+      "signature_bytes": 580,
+      "signature_sha256": "39af1a3ec0322221f803b8633bc1581ff31f394ce258a00fe05ff08da8f8a02f",
+      "check_seconds": 0.018
+    },
+    {
+      "tree": "balanced-3",
+      "case": "last-long-message-max-context",
+      "counter": 7,
+      "signature_bytes": 580,
+      "signature_sha256": "78fa61a525654f609b41ab04e567a217fb7fb935393bdaa6d5fc71e6359240dd",
+      "check_seconds": 0.016
+    },
+    {
+      "tree": "balanced-3",
+      "case": "stateless-deterministic",
+      "counter": null,
+      "signature_bytes": 5777,
+      "signature_sha256": "aaa71d49020690e2c21318f9b9b0c839ff1ba4b6ed9d72ce1812fbc5b08aba8d",
+      "check_seconds": 6.783
+    },
+    {
+      "tree": "balanced-3",
+      "case": "stateless-randomized",
+      "counter": null,
+      "signature_bytes": 5777,
+      "signature_sha256": "28573a09f231d2e1bfb1b19faa6199ba36370ebc231173e2b42c75e777369c5c",
+      "check_seconds": 7.672
+    },
+    {
+      "tree": "balanced-3",
+      "case": "exhausted-fallback",
+      "counter": 8,
+      "signature_bytes": 5777,
+      "signature_sha256": "aaa71d49020690e2c21318f9b9b0c839ff1ba4b6ed9d72ce1812fbc5b08aba8d",
+      "check_seconds": 9.59
+    },
+    {
+      "tree": "balanced-8",
+      "case": "first",
+      "counter": 0,
+      "signature_bytes": 660,
+      "signature_sha256": "c3025daee3b217f1650838d8753b5e774cff1177295b2575083e9ef0c579c0b4",
+      "check_seconds": 0.525
+    },
+    {
+      "tree": "balanced-8",
+      "case": "middle",
+      "counter": 128,
+      "signature_bytes": 660,
+      "signature_sha256": "640378e02f5cf8d7ab11fea203aee1de64904c78f01c39ca39951cdbcb8180de",
+      "check_seconds": 0.602
+    },
+    {
+      "tree": "balanced-8",
+      "case": "last",
+      "counter": 255,
+      "signature_bytes": 660,
+      "signature_sha256": "30824c580095976c3860ff39ed6f4a115e2c9bb13a082f9ce398d3fca1f13139",
+      "check_seconds": 0.607
+    },
+    {
+      "tree": "unbalanced-4",
+      "case": "first",
+      "counter": 0,
+      "signature_bytes": 548,
+      "signature_sha256": "584ed5ecafbc1a2e926c763078007c0dd48d8b12e94381a60459b7b9a2e7e554",
+      "check_seconds": 0.04
+    },
+    {
+      "tree": "unbalanced-4",
+      "case": "middle",
+      "counter": 2,
+      "signature_bytes": 580,
+      "signature_sha256": "8e27b281b73b296507168a28b9d1f77f97484a5c4e4c2d5c314f59476ed24990",
+      "check_seconds": 0.013
+    },
+    {
+      "tree": "unbalanced-4",
+      "case": "last",
+      "counter": 4,
+      "signature_bytes": 596,
+      "signature_sha256": "92d5d26d089b7b0962667d32219b9f0ca9c5bf561739a4504b40628d25b5df57",
+      "check_seconds": 0.012
+    },
+    {
+      "tree": "unbalanced-255",
+      "case": "first",
+      "counter": 0,
+      "signature_bytes": 548,
+      "signature_sha256": "29410fc45254cfb38610347fec5edd141449e72f1a5e67db6e1c95835b53642d",
+      "check_seconds": 1.025
+    },
+    {
+      "tree": "unbalanced-255",
+      "case": "middle",
+      "counter": 127,
+      "signature_bytes": 2587,
+      "signature_sha256": "e60654db8a239345738dc231deb40b4f562d50940fd46d2c0e74a3b0411951b5",
+      "check_seconds": 0.93
+    },
+    {
+      "tree": "unbalanced-255",
+      "case": "penultimate",
+      "counter": 254,
+      "signature_bytes": 4619,
+      "signature_sha256": "ab8cc6d8be59362975340c6b5f4d098d1108f01514966413500d0154f27f405c",
+      "check_seconds": 0.674
+    },
+    {
+      "tree": "unbalanced-255",
+      "case": "last",
+      "counter": 255,
+      "signature_bytes": 4619,
+      "signature_sha256": "b02bc6d48a85661e4d9fb2a052d13bc7eece4b3496badbb76e8752fc03508276",
+      "check_seconds": 0.552
+    }
+  ],
+  "keys": [
+    {
+      "tree": "balanced-3",
+      "cache_file_bytes": 16750,
+      "public_key": "202122232425262728292a2b2c2d2e2f017bd5a63a0ec4689a6e7ab02a58182b3a5ab60a0756e48b3191768bdb637e33"
+    },
+    {
+      "tree": "balanced-8",
+      "cache_file_bytes": 24686,
+      "public_key": "2b74bd064f98e12a73bc054e97e029721cd600f9211719933afa6519263b494bcb433268749e893d7300d068f157c13d"
+    },
+    {
+      "tree": "unbalanced-4",
+      "cache_file_bytes": 0,
+      "public_key": "42424242424242424242424242424242f5ede8f0e21198a1a01d7ebd251ecb09824b3e95c8f515dcfb15b41177278000"
+    },
+    {
+      "tree": "unbalanced-255",
+      "cache_file_bytes": 0,
+      "public_key": "dfdedddcdbdad9d8d7d6d5d4d3d2d1d036f5834aa0bfc2b16d3a5ec0e40750982dbe7ea771d629da0a9080b02032b9a4"
+    }
+  ]
+}

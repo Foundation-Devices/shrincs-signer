@@ -1,0 +1,53 @@
+// SPDX-FileCopyrightText: 2026 Foundation Devices, Inc. <hello@foundation.xyz>
+// SPDX-License-Identifier: MIT
+
+export global AppState {
+    // 0 setup, 1 transaction, 2 signing, 3 result, 4 index, 5 key details.
+    in-out property <int> page: 0;
+    in-out property <bool> busy: false;
+    in-out property <string> busy-title;
+    in-out property <string> busy-detail;
+    in-out property <int> progress: 0;
+    in-out property <int> progress-total: 0;
+    in-out property <bool> has-key: false;
+    in-out property <bool> has-transaction: false;
+    in-out property <string> key-id;
+    in-out property <int> next-index: 0;
+    in-out property <int> high-water: 0;
+    in-out property <int> capacity: 256;
+    in-out property <int> remaining: 256;
+    in-out property <int> input-count: 1;
+    in-out property <int> edit-index: 0;
+    in-out property <string> tx-id;
+    in-out property <string> tx-bytes;
+    in-out property <bool> xmss-available: false;
+    in-out property <string> keygen-seed: "—";
+    in-out property <string> keygen-xmss: "—";
+    in-out property <string> keygen-slh: "—";
+    in-out property <string> keygen-total: "—";
+    in-out property <string> cache-size: "—";
+    in-out property <string> backend: "Detecting";
+    in-out property <string> last-xmss: "Not measured";
+    in-out property <string> last-slh: "Not measured";
+    in-out property <string> result-title;
+    in-out property <string> result-time;
+    in-out property <string> result-average;
+    in-out property <string> result-verify;
+    in-out property <string> result-persist;
+    in-out property <string> result-total;
+    in-out property <string> result-bytes;
+    in-out property <string> result-states;
+    in-out property <string> result-detail;
+    in-out property <string> error;
+}
+
+export global Callbacks {
+    callback generate-key();
+    callback create-transaction(int);
+    callback sign(bool);
+    callback back();
+    callback set-index(int);
+    callback reset();
+    callback dismiss-result();
+    callback dismiss-error();
+}

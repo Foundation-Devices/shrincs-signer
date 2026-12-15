@@ -1,0 +1,7 @@
+target/
+.foundation-sdk/
+manifest.toml
+ui/gen/
+ui/ui
+__pycache__/
+*.pyc

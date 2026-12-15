@@ -1,0 +1,471 @@
+// SPDX-FileCopyrightText: 2026 Foundation Devices, Inc. <hello@foundation.xyz>
+// SPDX-License-Identifier: MIT
+
+#![cfg_attr(
+    all(
+        target_arch = "arm",
+        target_feature = "neon",
+        not(feature = "force-scalar")
+    ),
+    feature(stdarch_arm_neon_intrinsics)
+)]
+
+mod model;
+mod shrincs;
+mod theme;
+
+use model::{Algorithm, Session, SignResult, Store, Transaction};
+use slint_keyos_platform::{app_ui2, fs, slint::ComponentHandle};
+use std::sync::{Arc, Mutex};
+
+app_ui2!("SHRINCS Bench");
+
+struct DeviceStore(Arc<FileSystem>);
+
+impl Store for DeviceStore {
+    fn read(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+        match self.0.durable_file_read(name, fs::Location::AppData) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(fs::Error::FileNotFound) => Ok(None),
+            Err(error) => Err(format!("Could not read app storage: {error:?}")),
+        }
+    }
+    fn write(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        self.0
+            .durable_file_write(name, fs::Location::AppData, bytes)
+            .map_err(|error| format!("Could not save app storage: {error:?}"))
+    }
+    fn remove(&self, name: &str) -> Result<(), String> {
+        self.0
+            .durable_file_remove(name, fs::Location::AppData)
+            .map_err(|error| format!("Could not erase app storage: {error:?}"))
+    }
+}
+
+#[derive(Default)]
+struct Controller {
+    session: Option<Session>,
+    transaction: Option<Transaction>,
+    result: Option<SignResult>,
+    last_xmss: Option<u64>,
+    last_slh: Option<u64>,
+    busy: bool,
+    storage_blocked: bool,
+}
+
+fn backend_label() -> &'static str {
+    if cfg!(all(
+        any(target_arch = "arm", target_arch = "aarch64"),
+        target_feature = "neon",
+        not(feature = "force-scalar")
+    )) {
+        "ARM NEON · four parallel SHA-256 hashes"
+    } else if cfg!(feature = "force-scalar") {
+        "Scalar SHA-256 · comparison build"
+    } else {
+        "Scalar SHA-256 · this host has no ARM NEON"
+    }
+}
+
+fn sync_ui(ui: &AppWindow, controller: &Controller) {
+    let state = ui.global::<AppState>();
+    state.set_has_key(controller.session.is_some());
+    state.set_has_transaction(controller.transaction.is_some());
+    state.set_capacity(model::CAPACITY as i32);
+    state.set_backend(backend_label().into());
+    state.set_last_xmss(
+        controller
+            .last_xmss
+            .map(model::format_time)
+            .unwrap_or_else(|| "Not measured".into())
+            .into(),
+    );
+    state.set_last_slh(
+        controller
+            .last_slh
+            .map(model::format_time)
+            .unwrap_or_else(|| "Not measured".into())
+            .into(),
+    );
+
+    if let Some(session) = &controller.session {
+        let record = &session.record;
+        state.set_key_id(model::hex(&shrincs::sha256(&record.public)[..8]).into());
+        state.set_next_index(record.next_index as i32);
+        state.set_high_water(record.high_water as i32);
+        state.set_remaining(model::CAPACITY.saturating_sub(record.next_index) as i32);
+        state.set_keygen_seed(model::format_time(record.times.seed_us).into());
+        state.set_keygen_xmss(model::format_time(record.times.xmss_us).into());
+        state.set_keygen_slh(model::format_time(record.times.slh_us).into());
+        state.set_keygen_total(model::format_time(record.times.total_us).into());
+        state
+            .set_cache_size(format!("{:.1} KiB", session.cache.len_bytes() as f64 / 1024.0).into());
+        state.set_xmss_available(
+            controller.transaction.as_ref().is_some_and(|tx| {
+                tx.input_count <= model::CAPACITY.saturating_sub(record.next_index)
+            }),
+        );
+    } else {
+        state.set_key_id("".into());
+        state.set_next_index(0);
+        state.set_high_water(0);
+        state.set_remaining(model::CAPACITY as i32);
+        state.set_edit_index(0);
+        state.set_xmss_available(false);
+        state.set_cache_size("—".into());
+        state.set_keygen_seed("—".into());
+        state.set_keygen_xmss("—".into());
+        state.set_keygen_slh("—".into());
+        state.set_keygen_total("—".into());
+    }
+
+    if let Some(tx) = &controller.transaction {
+        state.set_input_count(tx.input_count as i32);
+        state.set_tx_id(model::hex(&tx.id).into());
+        state.set_tx_bytes(format!("{} bytes", tx.bytes.len()).into());
+    } else {
+        state.set_tx_id("".into());
+        state.set_tx_bytes("".into());
+    }
+
+    if let Some(result) = &controller.result {
+        state.set_result_title(format!("{} signed", result.algorithm.label()).into());
+        state.set_result_time(model::format_time(result.signing_us).into());
+        state.set_result_average(
+            model::format_time(result.signing_us / result.input_count as u64).into(),
+        );
+        state.set_result_verify(model::format_time(result.verification_us).into());
+        state.set_result_persist(if result.algorithm == Algorithm::SlhDsa {
+            "None required".into()
+        } else {
+            model::format_time(result.persistence_us).into()
+        });
+        state.set_result_total(model::format_time(result.total_us).into());
+        state.set_result_bytes(format!("{} B total", result.signature_bytes()).into());
+        state.set_result_states(match result.first_index {
+            Some(first) if result.input_count == 1 => format!("{first} (1 consumed)").into(),
+            Some(first) => format!(
+                "{}–{} ({} consumed)",
+                first,
+                first + result.input_count - 1,
+                result.input_count
+            )
+            .into(),
+            None => "Unchanged".into(),
+        });
+        let suffix = if result.reused_state {
+            " Test state reuse was enabled."
+        } else {
+            ""
+        };
+        state.set_result_detail(
+            format!(
+                "{} of {} input signatures verified.{suffix}",
+                result.input_count, result.input_count
+            )
+            .into(),
+        );
+    }
+}
+
+fn queue_progress(ui: &slint::Weak<AppWindow>, completed: u32, total: u32) {
+    let weak = ui.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = weak.upgrade() {
+            let state = ui.global::<AppState>();
+            state.set_progress(completed as i32);
+            state.set_progress_total(total as i32);
+            state.set_busy_detail(
+                format!("Signed and verified {completed} of {total} inputs").into(),
+            );
+        }
+    });
+}
+
+/// One worker owns the key/state/cache at a time. UI remains event-driven and
+/// cannot mutate the index, transaction, or key while an operation is running.
+fn run_job(
+    ui: &AppWindow,
+    controller: Arc<Mutex<Controller>>,
+    filesystem: Arc<FileSystem>,
+    title: &str,
+    detail: &str,
+    job: impl FnOnce(&mut Controller, &DeviceStore, &slint::Weak<AppWindow>) -> Result<i32, String>
+        + Send
+        + 'static,
+) {
+    {
+        let mut guard = controller.lock().unwrap();
+        if guard.busy {
+            return;
+        }
+        guard.busy = true;
+    }
+    let state = ui.global::<AppState>();
+    state.set_busy(true);
+    state.set_error("".into());
+    state.set_busy_title(title.into());
+    state.set_busy_detail(detail.into());
+    state.set_progress(0);
+    state.set_progress_total(0);
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let outcome = {
+            let mut guard = controller.lock().unwrap();
+            let result = job(&mut guard, &DeviceStore(filesystem), &weak);
+            guard.busy = false;
+            result
+        };
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let guard = controller.lock().unwrap();
+            sync_ui(&ui, &guard);
+            let state = ui.global::<AppState>();
+            state.set_busy(false);
+            match outcome {
+                Ok(page) => state.set_page(page),
+                Err(error) => {
+                    if guard.session.is_none() {
+                        state.set_page(0);
+                    } else if state.get_page() == 0 {
+                        state.set_page(1);
+                    }
+                    state.set_error(error.into());
+                }
+            }
+        });
+    });
+}
+
+fn app_main(cx: AppContext, ui: AppWindow) {
+    log_server::init_wait(env!("CARGO_CRATE_NAME")).unwrap();
+    log::set_max_level(log::LevelFilter::Info);
+    theme::init(&ui);
+    let filesystem = cx.fs.clone();
+    let controller = Arc::new(Mutex::new(Controller::default()));
+    sync_ui(&ui, &controller.lock().unwrap());
+
+    {
+        let weak = ui.as_weak();
+        let controller = controller.clone();
+        let filesystem = filesystem.clone();
+        ui.global::<Callbacks>().on_generate_key(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.global::<AppState>().get_busy() { return; }
+            run_job(&ui, controller.clone(), filesystem.clone(), "Creating your key", "Building both trees and saving their public nodes", move |controller, store, _| {
+                if controller.storage_blocked {
+                    return Err("Existing state could not be read safely. Use Reset from the menu before creating a new key.".into());
+                }
+                if controller.session.is_some() { return Ok(1); }
+                match model::generate_session(store, |seed| {
+                    getrandom::getrandom(seed).map_err(|e| format!("Random seed generation failed: {e}"))
+                }) {
+                    Ok(session) => {
+                        controller.session = Some(session);
+                        controller.transaction = None;
+                        controller.result = None;
+                        controller.last_slh = None;
+                        controller.last_xmss = None;
+                        Ok(1)
+                    }
+                    Err(error) => {
+                        // Distinguish a transient RNG failure (no file was
+                        // written) from a storage error after a possible commit.
+                        // Reconcile the actual durable record before any retry.
+                        match model::load_session(store) {
+                            Ok(session) => {
+                                controller.session = session;
+                                controller.storage_blocked = false;
+                            }
+                            Err(_) => controller.storage_blocked = true,
+                        }
+                        Err(error)
+                    }
+                }
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let controller = controller.clone();
+        ui.global::<Callbacks>()
+            .on_create_transaction(move |count| {
+                let Some(ui) = weak.upgrade() else { return };
+                if ui.global::<AppState>().get_busy() {
+                    return;
+                }
+                let mut guard = controller.lock().unwrap();
+                if guard.busy {
+                    return;
+                }
+                let result = (|| {
+                    let session = guard.session.as_ref().ok_or("Create a key first.")?;
+                    let count =
+                        u32::try_from(count).map_err(|_| "Input count must be positive.")?;
+                    model::check_inputs(count)?;
+                    let mut entropy = [0u8; 32];
+                    getrandom::getrandom(&mut entropy)
+                        .map_err(|e| format!("Transaction randomness failed: {e}"))?;
+                    Transaction::new(count, entropy, &session.record.public)
+                })();
+                match result {
+                    Ok(transaction) => {
+                        guard.transaction = Some(transaction);
+                        guard.result = None;
+                        guard.last_slh = None;
+                        guard.last_xmss = None;
+                        sync_ui(&ui, &guard);
+                        ui.global::<AppState>().set_page(2);
+                    }
+                    Err(error) => ui.global::<AppState>().set_error(error.into()),
+                }
+            });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let controller = controller.clone();
+        let filesystem = filesystem.clone();
+        ui.global::<Callbacks>().on_sign(move |stateful| {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.global::<AppState>().get_busy() { return; }
+            let algorithm = if stateful { Algorithm::Xmss } else { Algorithm::SlhDsa };
+            run_job(&ui, controller.clone(), filesystem.clone(), &format!("Signing with {}", algorithm.label()), "Signing and verifying each synthetic input", move |controller, store, weak| {
+                if controller.storage_blocked { return Err("Storage is unavailable. Reopen the app or Reset to continue.".into()); }
+                let session = controller.session.as_mut().ok_or("Create a key first.")?;
+                let transaction = controller.transaction.as_ref().ok_or("Create a transaction first.")?;
+                queue_progress(weak, 0, transaction.input_count);
+                let result = model::sign_transaction(session, store, transaction, algorithm, |completed, total| queue_progress(weak, completed, total))?;
+                // The log carries only public benchmark metrics, never key bytes.
+                log::info!("SHRINCS_BENCH,path={},inputs={},sign_us={},verify_us={},persist_us={},total_us={},bytes={},backend={}",
+                    algorithm.label(), result.input_count, result.signing_us, result.verification_us,
+                    result.persistence_us, result.total_us, result.signature_bytes(), backend_label());
+                if algorithm == Algorithm::SlhDsa { controller.last_slh = Some(result.signing_us); }
+                else { controller.last_xmss = Some(result.signing_us); }
+                controller.result = Some(result);
+                Ok(3)
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let controller = controller.clone();
+        ui.global::<Callbacks>().on_back(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.global::<AppState>().get_busy() {
+                return;
+            }
+            let mut guard = controller.lock().unwrap();
+            if guard.busy {
+                return;
+            }
+            guard.transaction = None;
+            guard.result = None;
+            guard.last_xmss = None;
+            guard.last_slh = None;
+            sync_ui(&ui, &guard);
+            ui.global::<AppState>()
+                .set_page(if guard.session.is_some() { 1 } else { 0 });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let controller = controller.clone();
+        ui.global::<Callbacks>().on_dismiss_result(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.global::<AppState>().get_busy() {
+                return;
+            }
+            let guard = controller.lock().unwrap();
+            sync_ui(&ui, &guard);
+            ui.global::<AppState>()
+                .set_page(if guard.transaction.is_some() {
+                    2
+                } else if guard.session.is_some() {
+                    1
+                } else {
+                    0
+                });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let controller = controller.clone();
+        let filesystem = filesystem.clone();
+        ui.global::<Callbacks>().on_set_index(move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.global::<AppState>().get_busy() { return; }
+            run_job(&ui, controller.clone(), filesystem.clone(), "Saving XMSS state", "Writing the new index to app storage", move |controller, store, _| {
+                if controller.storage_blocked { return Err("Storage is unavailable. Reopen the app or Reset to continue.".into()); }
+                let index = u32::try_from(index).map_err(|_| "Index must be positive or zero.")?;
+                if let Err(error) = controller.session.as_mut().ok_or("Create a key first.")?.record.set_index(store, index) {
+                    controller.storage_blocked = true;
+                    return Err(format!("The index write could not be confirmed. Reopen the app to reload its saved state, or Reset. {error}"));
+                }
+                Ok(if controller.transaction.is_some() { 2 } else { 1 })
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let controller = controller.clone();
+        let filesystem = filesystem.clone();
+        ui.global::<Callbacks>().on_reset(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.global::<AppState>().get_busy() {
+                return;
+            }
+            run_job(
+                &ui,
+                controller.clone(),
+                filesystem.clone(),
+                "Resetting the app",
+                "Erasing the key, state, and precomputed trees",
+                move |controller, store, _| {
+                    let result = model::reset(store);
+                    controller.session = None;
+                    controller.transaction = None;
+                    controller.result = None;
+                    controller.last_xmss = None;
+                    controller.last_slh = None;
+                    controller.storage_blocked = result.is_err();
+                    result.map(|_| 0)
+                },
+            );
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.global::<Callbacks>().on_dismiss_error(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.global::<AppState>().set_error("".into());
+            }
+        });
+    }
+
+    run_job(
+        &ui,
+        controller,
+        filesystem,
+        "Opening SHRINCS",
+        "Loading the key and checking the saved tree cache",
+        |controller, store, _| match model::load_session(store) {
+            Ok(session) => {
+                controller.session = session;
+                controller.storage_blocked = false;
+                Ok(if controller.session.is_some() { 1 } else { 0 })
+            }
+            Err(error) => {
+                controller.storage_blocked = true;
+                Err(error)
+            }
+        },
+    );
+    ui.run().expect("SHRINCS UI running");
+}

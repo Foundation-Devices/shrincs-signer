@@ -1,0 +1,26 @@
+{
+  "result": "passed",
+  "sdk_commit": "92091f5b63613482eaf9b05d2643f610439bcc53",
+  "check": "cargo +nightly check (hosted x86_64-unknown-linux-gnu)",
+  "application_sources_identical_to_delivered": true,
+  "differences": [],
+  "application_source_sha256": {
+    "build.rs": "265493febea9f5497e6996e85886eed816d05bdd80fca2207be50b7fe865434d",
+    "src/main.rs": "08f459c2751b7f874b1be7c6646cf942d46eab31d91a51d99b89522659b5c5c7",
+    "src/model.rs": "65d38995fd6b7fce99e1f532dcbd2351859ce1d3351b0986248d51a069ccbf2c",
+    "src/neon.rs": "c91df0da90dd55af6a588d309b83b03b9192774073be285e58cb184b14119069",
+    "src/shrincs.rs": "ff8d3cfa46927874e01e8df0dc47d3a3fdd909a1a7265243fdef6c055a5f4407",
+    "src/theme.rs": "e162cc3acbbe5897be7366c805c2562b968aaf5cc364dad358794a9edfcbd931",
+    "ui/app.slint": "c45a8eb97f206fee8ed12c89958cf847168ee14275d652dc8e3447f046b9a317",
+    "ui/callbacks.slint": "b8a43ec35d6cb578648933a8085960181d876e77fc63b18215a688908e58561f"
+  },
+  "host_configuration": "Throwaway Cargo.toml adds pinned Git i-slint-common/fontconfig-dlopen to dependencies and build-dependencies; SDK actual theme compiler generated app_theme.rs; real schema manifest with gui-app and signer-storage permissions. No SDK stubs.",
+  "limits": "Type-check only; no linked firmware, KeyOS simulator, or physical hardware execution.",
+  "final_whitespace_normalization": {
+    "Cargo.toml": "0b3536cb1fd27676a4586a60ba6dc10097292a58a682dae494cda0061c547669",
+    "app-config.toml": "7a0723f0f9c12273cbcc663faa538082f279b98e3b8d439a44192de4dcbb5034",
+    "permission_templates.toml": "b7862ad7941f7dd0b3b22e3bae6813e037d90a52b9fc34b8c249d40e014710a5",
+    "build.rs": "265493febea9f5497e6996e85886eed816d05bdd80fca2207be50b7fe865434d",
+    "ui/callbacks.slint": "b8a43ec35d6cb578648933a8085960181d876e77fc63b18215a688908e58561f"
+  }
+}

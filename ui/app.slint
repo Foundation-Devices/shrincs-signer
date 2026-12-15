@@ -1,0 +1,639 @@
+// SPDX-FileCopyrightText: 2026 Foundation Devices, Inc. <hello@foundation.xyz>
+// SPDX-License-Identifier: MIT
+
+import { Theme, UISize, Images, ControlSize, ButtonVariant, ButtonState } from "@ui/theme.slint";
+import { Button } from "@ui/button.slint";
+import { AppState, Callbacks } from "callbacks.slint";
+
+export { AppState, Callbacks, Theme, Images, ControlSize, ButtonVariant, ButtonState }
+
+global BenchColors {
+    out property <color> background: Theme.palette-background;
+    out property <color> foreground: Theme.palette-foreground;
+    out property <color> muted: Theme.is-dark ? #b7b7bc : #62656d;
+    out property <color> surface: Theme.is-dark ? #1d2025 : #f3f5f7;
+    out property <color> elevated: Theme.is-dark ? #282c33 : #ffffff;
+    out property <color> border: Theme.is-dark ? #373d46 : #dce1e6;
+    out property <color> accent: Theme.palette-primary;
+    out property <color> accent-surface: Theme.is-dark ? #163238 : #e4f4f5;
+    out property <color> success: Theme.is-dark ? #82d4ad : #18794e;
+    out property <color> warning: Theme.is-dark ? #e9c284 : #905b16;
+    out property <color> warning-surface: Theme.is-dark ? #382d1d : #fff4df;
+}
+
+component Label inherits Text {
+    color: BenchColors.muted;
+    font-family: Theme.font-primary;
+    font-size: 17px;
+    wrap: word-wrap;
+    vertical-stretch: 0;
+}
+
+component Heading inherits Text {
+    color: BenchColors.foreground;
+    font-family: Theme.font-primary;
+    font-size: 32px;
+    font-weight: 650;
+    wrap: word-wrap;
+    vertical-stretch: 0;
+}
+
+component BenchButton inherits Button {
+    full-width: true;
+    size: ControlSize.md;
+    height: 58px;
+    vertical-stretch: 0;
+    border-radius: 20px;
+    font-size: 20px;
+    font-weight: 600;
+    disabled: AppState.busy;
+}
+
+component SmallButton inherits Button {
+    size: ControlSize.sm;
+    height: 46px;
+    vertical-stretch: 0;
+    border-radius: 15px;
+    font-size: 18px;
+    variant: ButtonVariant.secondary;
+    disabled: AppState.busy;
+}
+
+component MetricRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <bool> prominent: false;
+    spacing: 12px;
+    vertical-stretch: 0;
+    height: 30px;
+    Label { text: root.label; vertical-alignment: center; horizontal-stretch: 1; font-size: 17px; }
+    Text {
+        text: root.value;
+        color: root.prominent ? BenchColors.accent : BenchColors.foreground;
+        font-family: Theme.font-primary;
+        font-size: 18px;
+        font-weight: 600;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+component Divider inherits Rectangle {
+    height: 1px;
+    vertical-stretch: 0;
+    background: BenchColors.border;
+}
+
+component Panel inherits Rectangle {
+    background: BenchColors.surface;
+    border-radius: 22px;
+    border-width: 1px;
+    border-color: BenchColors.border;
+    vertical-stretch: 0;
+}
+
+export component AppWindow inherits Window {
+    title: "SHRINCS Bench";
+    preferred-width: UISize.screen-width;
+    preferred-height: UISize.screen-height;
+    background: BenchColors.background;
+
+    property <bool> menu-open: false;
+    property <int> menu-return-page: 1;
+    property <int> confirmation: 0; // 1 reset, 2 state reuse.
+    property <int> pending-index: 0;
+    property <int> displayed-page: AppState.page;
+    changed displayed-page => { page-scroll.viewport-y = 0px; }
+
+    callback go-back();
+    go-back => {
+        if (!AppState.busy) {
+            if (AppState.page == 4 || AppState.page == 5) {
+                AppState.page = root.menu-return-page;
+            } else {
+                Callbacks.back();
+            }
+        }
+    }
+
+    VerticalLayout {
+        padding-left: 24px;
+        padding-right: 24px;
+        padding-top: UISize.control-center-status-bar-height + 12px;
+        padding-bottom: 20px;
+        spacing: 18px;
+
+        // One persistent toolbar: navigation on the left, app actions on the right.
+        Rectangle {
+            height: 52px;
+            vertical-stretch: 0;
+            if AppState.page >= 2: SmallButton {
+                x: 0px; y: 0px; width: 48px; height: 48px;
+                text: "←";
+                font-size: 27px;
+                clicked => { root.go-back(); }
+            }
+            VerticalLayout {
+                x: AppState.page >= 2 ? 60px : 0px;
+                width: parent.width - (AppState.page >= 2 ? 120px : 60px);
+                spacing: 2px;
+                Text {
+                    text: "SHRINCS";
+                    color: BenchColors.foreground;
+                    font-family: Theme.font-primary;
+                    font-size: 22px;
+                    font-weight: 700;
+                }
+                Label { text: "SIGNING BENCH"; font-size: 11px; }
+            }
+            SmallButton {
+                x: parent.width - 48px; y: 0px; width: 48px; height: 48px;
+                text: "⋮";
+                font-size: 28px;
+                clicked => { root.menu-open = !root.menu-open; }
+            }
+        }
+
+        if AppState.page <= 3: HorizontalLayout {
+            spacing: 8px;
+            height: 28px;
+            vertical-stretch: 0;
+            for item in [
+                { title: "1  KEY", selected: AppState.page == 0, complete: AppState.has-key },
+                { title: "2  TRANSACTION", selected: AppState.page == 1, complete: AppState.has-transaction },
+                { title: "3  SIGN", selected: AppState.page >= 2, complete: false }
+            ]: Rectangle {
+                background: item.selected ? BenchColors.accent-surface : BenchColors.surface;
+                border-radius: 8px;
+                Text {
+                    text: item.title;
+                    color: item.selected || item.complete ? BenchColors.accent : BenchColors.muted;
+                    font-family: Theme.font-primary;
+                    font-size: 11px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // Scrolling keeps all controls reachable on smaller simulator windows.
+        page-scroll := Flickable {
+            vertical-stretch: 1;
+            viewport-width: self.width;
+            viewport-height: content.preferred-height;
+            content := VerticalLayout {
+                width: parent.width;
+                spacing: 16px;
+
+                if AppState.page == 0: VerticalLayout {
+                    spacing: 22px;
+                    Heading { text: "Two signing paths.\nOne local key."; font-size: 38px; }
+                    Label {
+                        text: "Create a fresh seed, then measure XMSS and SLH-DSA on the same synthetic transaction.";
+                        font-size: 19px;
+                    }
+                    Panel {
+                        height: 190px;
+                        VerticalLayout {
+                            padding: 22px; spacing: 14px;
+                            HorizontalLayout {
+                                spacing: 18px;
+                                VerticalLayout {
+                                    Text { text: "256"; color: BenchColors.accent; font-family: Theme.font-primary; font-size: 44px; font-weight: 650; }
+                                    Label { text: "XMSS states"; }
+                                }
+                                Rectangle { width: 1px; background: BenchColors.border; }
+                                VerticalLayout {
+                                    Text { text: "2"; color: BenchColors.foreground; font-family: Theme.font-primary; font-size: 44px; font-weight: 650; }
+                                    Label { text: "signing paths"; }
+                                }
+                            }
+                            Divider { }
+                            Label { text: "Tree data is precomputed and saved for faster signing."; font-size: 16px; }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Rectangle { width: 7px; height: 7px; border-radius: 4px; background: BenchColors.accent; }
+                        Label { text: AppState.backend; font-size: 15px; }
+                    }
+                }
+
+                if AppState.page == 1: VerticalLayout {
+                    spacing: 18px;
+                    Heading { text: "Build a transaction"; }
+                    Label { text: "Choose how many inputs to sign. Each input gets its own signature."; font-size: 18px; }
+                    Panel {
+                        height: 218px;
+                        VerticalLayout {
+                            padding: 20px; spacing: 14px;
+                            Label { text: "NUMBER OF INPUTS"; font-size: 13px; }
+                            HorizontalLayout {
+                                spacing: 18px;
+                                SmallButton {
+                                    width: 58px; height: 62px; text: "−"; font-size: 30px;
+                                    disabled: AppState.busy || AppState.input-count <= 1;
+                                    clicked => { AppState.input-count = max(1, AppState.input-count - 1); }
+                                }
+                                Text {
+                                    text: AppState.input-count;
+                                    color: BenchColors.foreground;
+                                    font-family: Theme.font-primary;
+                                    font-size: 52px; font-weight: 650;
+                                    horizontal-alignment: center; vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                                SmallButton {
+                                    width: 58px; height: 62px; text: "+"; font-size: 30px;
+                                    disabled: AppState.busy || AppState.input-count >= 64;
+                                    clicked => { AppState.input-count = min(64, AppState.input-count + 1); }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                for choice in [1, 4, 16, 64]: SmallButton {
+                                    text: choice;
+                                    variant: AppState.input-count == choice ? ButtonVariant.primary : ButtonVariant.secondary;
+                                    clicked => { AppState.input-count = choice; }
+                                }
+                            }
+                        }
+                    }
+                    Panel {
+                        height: 126px;
+                        VerticalLayout {
+                            padding: 18px; spacing: 8px;
+                            MetricRow { label: "Key generated"; value: AppState.keygen-total; prominent: true; }
+                            MetricRow { label: "Next XMSS state"; value: AppState.next-index + " / " + AppState.capacity; }
+                            MetricRow { label: "Cached tree data"; value: AppState.cache-size; }
+                        }
+                    }
+                    Label { text: "Synthetic data only. No network or funds."; font-size: 15px; }
+                }
+
+                if AppState.page == 2: VerticalLayout {
+                    spacing: 14px;
+                    Heading { text: "Choose a signing path"; font-size: 29px; }
+                    Panel {
+                        height: 86px;
+                        VerticalLayout {
+                            padding: 16px; spacing: 6px;
+                            Text {
+                                text: AppState.input-count + (AppState.input-count == 1 ? " input" : " inputs") + "  ·  " + AppState.tx-bytes;
+                                color: BenchColors.foreground; font-family: Theme.font-primary; font-size: 20px; font-weight: 600;
+                            }
+                            Label { text: "TX " + AppState.tx-id; font-size: 13px; overflow: elide; wrap: no-wrap; }
+                        }
+                    }
+                    Panel {
+                        height: 174px;
+                        VerticalLayout {
+                            padding: 18px; spacing: 10px;
+                            HorizontalLayout {
+                                Text { text: "SLH-DSA"; color: BenchColors.foreground; font-family: Theme.font-primary; font-size: 25px; font-weight: 650; }
+                                Label { text: "STATELESS"; font-size: 11px; horizontal-alignment: right; vertical-alignment: center; }
+                            }
+                            Label { text: "Leaves XMSS state unchanged · last " + AppState.last-slh; font-size: 15px; }
+                            BenchButton {
+                                text: "Sign with SLH-DSA";
+                                height: 52px;
+                                clicked => { Callbacks.sign(false); }
+                            }
+                        }
+                    }
+                    Panel {
+                        height: 174px;
+                        VerticalLayout {
+                            padding: 18px; spacing: 10px;
+                            HorizontalLayout {
+                                Text { text: "XMSS"; color: BenchColors.foreground; font-family: Theme.font-primary; font-size: 25px; font-weight: 650; }
+                                Label { text: "STATEFUL"; font-size: 11px; horizontal-alignment: right; vertical-alignment: center; }
+                            }
+                            Label {
+                                text: AppState.xmss-available
+                                    ? AppState.remaining + " states available · last " + AppState.last-xmss
+                                    : "Not enough unused states for this transaction.";
+                                color: AppState.xmss-available ? BenchColors.muted : BenchColors.warning;
+                                font-size: 15px;
+                            }
+                            BenchButton {
+                                text: "Sign with XMSS";
+                                height: 52px;
+                                variant: ButtonVariant.secondary;
+                                disabled: AppState.busy || !AppState.xmss-available;
+                                clicked => { Callbacks.sign(true); }
+                            }
+                        }
+                    }
+                    Label { text: "SHRINCS custom parameters. Every signature is verified on Passport."; font-size: 14px; }
+                    if AppState.next-index < AppState.high-water: Label {
+                        text: "Test override active: XMSS may reuse one-time states.";
+                        font-size: 14px;
+                        color: BenchColors.warning;
+                    }
+                }
+
+                if AppState.page == 3: VerticalLayout {
+                    spacing: 16px;
+                    Heading { text: AppState.result-title; font-size: 30px; }
+                    Panel {
+                        height: 138px;
+                        background: BenchColors.accent-surface;
+                        border-width: 0px;
+                        VerticalLayout {
+                            padding: 20px; spacing: 5px;
+                            Label { text: "TOTAL SIGNING TIME"; color: BenchColors.accent; font-size: 12px; }
+                            Text {
+                                text: AppState.result-time; color: BenchColors.foreground;
+                                font-family: Theme.font-primary; font-size: 46px; font-weight: 650;
+                                overflow: elide;
+                            }
+                            Label { text: AppState.result-average + " per input"; font-size: 16px; }
+                        }
+                    }
+                    Panel {
+                        height: 210px;
+                        VerticalLayout {
+                            padding: 18px; spacing: 6px;
+                            MetricRow { label: "Signature bytes"; value: AppState.result-bytes; }
+                            MetricRow { label: "Verification"; value: AppState.result-verify; }
+                            MetricRow { label: "State & file writes"; value: AppState.result-persist; }
+                            MetricRow { label: "Complete operation"; value: AppState.result-total; }
+                            Divider { }
+                            MetricRow { label: "XMSS states"; value: AppState.result-states; }
+                        }
+                    }
+                    Label { text: AppState.result-detail; color: BenchColors.success; font-size: 17px; }
+                    Label { text: "Signing time excludes verification and file writes."; font-size: 14px; }
+                }
+
+                if AppState.page == 4: VerticalLayout {
+                    spacing: 18px;
+                    Heading { text: "Set the state index"; }
+                    Label { text: "Choose the next XMSS state. The change is saved locally."; font-size: 18px; }
+                    Panel {
+                        height: 258px;
+                        VerticalLayout {
+                            padding: 20px; spacing: 14px;
+                            Label { text: "NEXT STATE · 0 TO " + AppState.capacity; font-size: 13px; }
+                            HorizontalLayout {
+                                spacing: 16px;
+                                SmallButton {
+                                    width: 58px; height: 60px; text: "−"; font-size: 28px;
+                                    disabled: AppState.busy || AppState.edit-index <= 0;
+                                    clicked => { AppState.edit-index = max(0, AppState.edit-index - 1); }
+                                }
+                                Text {
+                                    text: AppState.edit-index; color: BenchColors.foreground;
+                                    font-family: Theme.font-primary; font-size: 49px; font-weight: 650;
+                                    horizontal-alignment: center; vertical-alignment: center; horizontal-stretch: 1;
+                                }
+                                SmallButton {
+                                    width: 58px; height: 60px; text: "+"; font-size: 28px;
+                                    disabled: AppState.busy || AppState.edit-index >= AppState.capacity;
+                                    clicked => { AppState.edit-index = min(AppState.capacity, AppState.edit-index + 1); }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                SmallButton { text: "−16"; clicked => { AppState.edit-index = max(0, AppState.edit-index - 16); } }
+                                SmallButton { text: "+16"; clicked => { AppState.edit-index = min(AppState.capacity, AppState.edit-index + 16); } }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                SmallButton { text: "0"; clicked => { AppState.edit-index = 0; } }
+                                SmallButton { text: "High-water"; font-size: 14px; clicked => { AppState.edit-index = AppState.high-water; } }
+                                SmallButton { text: AppState.capacity; clicked => { AppState.edit-index = AppState.capacity; } }
+                            }
+                        }
+                    }
+                    MetricRow { label: "Current index"; value: AppState.next-index; }
+                    MetricRow { label: "High-water mark"; value: AppState.high-water; }
+                    if AppState.edit-index < AppState.high-water: Panel {
+                        height: 104px;
+                        background: BenchColors.warning-surface;
+                        border-width: 0px;
+                        Label {
+                            x: 16px; y: 16px; width: parent.width - 32px; height: parent.height - 32px;
+                            text: "Below the high-water mark. This can reuse one-time signing keys. You will be asked to confirm a test override.";
+                            color: BenchColors.warning; font-size: 16px;
+                        }
+                    }
+                    if AppState.edit-index >= AppState.high-water: Label {
+                        text: AppState.edit-index == AppState.capacity
+                            ? "This marks XMSS as exhausted. SLH-DSA remains available."
+                            : "Moving forward skips states. The high-water mark never moves backward.";
+                        font-size: 16px;
+                    }
+                }
+
+                if AppState.page == 5: VerticalLayout {
+                    spacing: 16px;
+                    Heading { text: "Your benchmark key"; }
+                    Label { text: "KEY ID  " + AppState.key-id; font-size: 15px; }
+                    Panel {
+                        height: 210px;
+                        VerticalLayout {
+                            padding: 18px; spacing: 6px;
+                            Label { text: "KEY GENERATION"; font-size: 12px; }
+                            MetricRow { label: "Random seed"; value: AppState.keygen-seed; }
+                            MetricRow { label: "XMSS tree"; value: AppState.keygen-xmss; }
+                            MetricRow { label: "SLH-DSA tree"; value: AppState.keygen-slh; }
+                            Divider { }
+                            MetricRow { label: "Total key generation"; value: AppState.keygen-total; prominent: true; }
+                        }
+                    }
+                    Panel {
+                        height: 174px;
+                        VerticalLayout {
+                            padding: 18px; spacing: 6px;
+                            MetricRow { label: "Next XMSS index"; value: AppState.next-index; }
+                            MetricRow { label: "High-water mark"; value: AppState.high-water; }
+                            MetricRow { label: "State capacity"; value: AppState.capacity; }
+                            MetricRow { label: "Saved precomputation"; value: AppState.cache-size; }
+                        }
+                    }
+                    Label { text: AppState.backend; font-size: 17px; color: BenchColors.accent; }
+                    Label { text: "The key and signing state stay in this app's private storage. SHRINCS uses its own SLH-DSA parameter set."; font-size: 16px; }
+                }
+            }
+        }
+
+        if AppState.page == 0: BenchButton {
+            text: "Create seed & key";
+            clicked => { Callbacks.generate-key(); }
+        }
+        if AppState.page == 1: BenchButton {
+            text: "Create transaction";
+            clicked => { Callbacks.create-transaction(AppState.input-count); }
+        }
+        if AppState.page == 3: BenchButton {
+            text: "OK";
+            clicked => { Callbacks.dismiss-result(); }
+        }
+        if AppState.page == 4: BenchButton {
+            text: "Save index";
+            clicked => {
+                root.pending-index = AppState.edit-index;
+                if (AppState.edit-index < AppState.high-water) {
+                    root.confirmation = 2;
+                } else {
+                    Callbacks.set-index(AppState.edit-index);
+                }
+            }
+        }
+        if AppState.page == 5: BenchButton {
+            text: "Done";
+            variant: ButtonVariant.secondary;
+            clicked => { AppState.page = root.menu-return-page; }
+        }
+        if AppState.page == 0 || AppState.page == 2: Label {
+            text: "SHRINCS draft · Synthetic transactions";
+            font-size: 12px;
+            horizontal-alignment: center;
+        }
+    }
+
+    // Top-right application menu.
+    if root.menu-open && !AppState.busy: Rectangle {
+        width: parent.width; height: parent.height;
+        background: #00000055;
+        TouchArea { clicked => { root.menu-open = false; } }
+        Rectangle {
+            x: parent.width - self.width - 24px;
+            y: UISize.control-center-status-bar-height + 70px;
+            width: parent.width - 80px;
+            height: menu-layout.preferred-height;
+            background: BenchColors.elevated;
+            border-radius: 22px;
+            border-width: 1px;
+            border-color: BenchColors.border;
+            menu-layout := VerticalLayout {
+                padding: 12px; spacing: 8px;
+                if AppState.has-key: BenchButton {
+                    text: "Set XMSS index";
+                    variant: ButtonVariant.secondary;
+                    clicked => {
+                        root.menu-open = false;
+                        if (AppState.page < 4) { root.menu-return-page = AppState.page; }
+                        AppState.edit-index = AppState.next-index;
+                        AppState.page = 4;
+                    }
+                }
+                if AppState.has-key: BenchButton {
+                    text: "Key & timings";
+                    variant: ButtonVariant.secondary;
+                    clicked => {
+                        root.menu-open = false;
+                        if (AppState.page < 4) { root.menu-return-page = AppState.page; }
+                        AppState.page = 5;
+                    }
+                }
+                BenchButton {
+                    text: "Reset app";
+                    variant: ButtonVariant.danger;
+                    clicked => { root.menu-open = false; root.confirmation = 1; }
+                }
+                SmallButton {
+                    text: "Close";
+                    clicked => { root.menu-open = false; }
+                }
+            }
+        }
+    }
+
+    // Destructive and unsafe benchmark operations have an explicit local confirmation.
+    if root.confirmation != 0 && !AppState.busy: Rectangle {
+        width: parent.width; height: parent.height;
+        background: #00000099;
+        TouchArea { }
+        Rectangle {
+            width: parent.width - 48px;
+            height: confirm-layout.preferred-height;
+            x: 24px; y: (parent.height - self.height) / 2;
+            background: BenchColors.elevated;
+            border-radius: 24px;
+            confirm-layout := VerticalLayout {
+                padding: 24px; spacing: 18px;
+                Heading { text: root.confirmation == 1 ? "Reset SHRINCS?" : "Reuse XMSS state?"; font-size: 29px; }
+                Label {
+                    text: root.confirmation == 1
+                        ? "Erase the private key, saved XMSS state, cached tree data, transaction, and results. The app will start again at key creation."
+                        : "Index " + root.pending-index + " is below the high-water mark of " + AppState.high-water + ". Reusing an XMSS one-time key can compromise signatures. Allow this only for disposable benchmark keys.";
+                    font-size: 18px;
+                }
+                BenchButton {
+                    text: root.confirmation == 1 ? "Erase & start over" : "Allow test state reuse";
+                    variant: ButtonVariant.danger;
+                    clicked => {
+                        let action = root.confirmation;
+                        root.confirmation = 0;
+                        if (action == 1) { Callbacks.reset(); }
+                        else { Callbacks.set-index(root.pending-index); }
+                    }
+                }
+                BenchButton {
+                    text: "Cancel";
+                    variant: ButtonVariant.secondary;
+                    clicked => { root.confirmation = 0; }
+                }
+            }
+        }
+    }
+
+    if AppState.error != "" && !AppState.busy: Rectangle {
+        width: parent.width; height: parent.height;
+        background: #00000099;
+        TouchArea { }
+        Rectangle {
+            x: 24px; y: (parent.height - self.height) / 2;
+            width: parent.width - 48px;
+            height: error-layout.preferred-height;
+            background: BenchColors.elevated;
+            border-radius: 24px;
+            error-layout := VerticalLayout {
+                padding: 24px; spacing: 20px;
+                Heading { text: "Could not complete"; font-size: 29px; }
+                Label { text: AppState.error; font-size: 18px; }
+                BenchButton { text: "OK"; clicked => { Callbacks.dismiss-error(); } }
+            }
+        }
+    }
+
+    if AppState.busy: Rectangle {
+        width: parent.width; height: parent.height;
+        background: Theme.is-dark ? #090c10ee : #f6f8faee;
+        TouchArea { }
+        Rectangle {
+            x: 24px; y: (parent.height - self.height) / 2;
+            width: parent.width - 48px;
+            height: busy-layout.preferred-height;
+            background: BenchColors.elevated;
+            border-radius: 24px;
+            border-width: 1px;
+            border-color: BenchColors.border;
+            busy-layout := VerticalLayout {
+                padding: 26px; spacing: 18px;
+                Label { text: "MEASURING ON PASSPORT"; font-size: 12px; color: BenchColors.accent; }
+                Heading { text: AppState.busy-title; font-size: 29px; }
+                Label { text: AppState.busy-detail; font-size: 18px; }
+                if AppState.progress-total > 0: Rectangle {
+                    height: 6px; background: BenchColors.surface; border-radius: 3px;
+                    Rectangle {
+                        width: parent.width * max(0, min(1, AppState.progress / max(1.0, AppState.progress-total)));
+                        height: parent.height;
+                        background: BenchColors.accent;
+                        border-radius: 3px;
+                    }
+                }
+                if AppState.progress-total > 0: Label {
+                    text: AppState.progress + " / " + AppState.progress-total;
+                    horizontal-alignment: right; font-size: 15px;
+                }
+                Label { text: "The result will appear when this operation finishes."; font-size: 15px; }
+            }
+        }
+    }
+}
