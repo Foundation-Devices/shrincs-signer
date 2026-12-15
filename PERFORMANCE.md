@@ -1,6 +1,75 @@
 # SHA-256 and signing performance
 
-## Passport Prime, ARMv7 assembly and WOTS at `59702f3be`, 2026-12-15
+## Passport Prime, ARMv7 WOTS chains and FORS leaves, 2026-12-15
+
+The default build signed one SLH-DSA input in **4.653 s** on KeyOS 1.5.0
+with clearing enabled. That saves 270 ms (5.5%) over the measured baseline
+at `6bc805203` and 2.588 s (35.7%) over the restored build. Most of the
+gain came from specializing the SHA-256 schedule for these two operations.
+
+| Release | Median signing | Signing range | Median verification | Median complete operation |
+| --- | ---: | ---: | ---: | ---: |
+| Default, clearing | 4.653 s | 4.651–4.690 s | 18.4 ms | 4.695 s |
+| Clearing and `fault-checks` | 9.291 s | 9.290–9.292 s | 17.4 ms | 9.325 s |
+
+Each release above signed three fresh single-input synthetic transactions.
+Both used the saved benchmark key and persistent public cache. The
+[raw timings](tests/prime-chains-2026-12-15.csv) also include the prototypes
+and optional cache builds. See [validation results](VALIDATION.md) for the
+byte comparisons and SHA-256 tests.
+
+### Optional partial subtree cache
+
+| Build | First signature | Cache hit | Input on reuse |
+| --- | ---: | ---: | --- |
+| `partial-cache` | 4.656 s | 3.763 s | Same transaction |
+| Both features | 9.296 s | 8.397 s | Same transaction |
+| Validation app | 4.655 s | 3.765 s | Different digest, same tree |
+
+Each row is a single pair. The validation app timed fixture signatures
+separately from the CSV transaction runs. Both signatures matched the
+scalar implementation on tree 176, leaves 50 and 412. This cache stays
+in session RAM and remains off by default. With only one tree cached, a
+fresh uniformly distributed index hits it with probability 1/512.
+
+### Experiments in order
+
+| Candidate | Parent build | Median signing | Runs |
+| --- | --- | ---: | ---: |
+| Current baseline | `6bc805203` | 4.922 s | 3 |
+| WOTS chain loop in assembly | Baseline | 4.913 s | 3 |
+| FORS leaves in the same kernel | WOTS | 4.912 s | 3 |
+| FORS parent reduction in assembly | Both chain types | 4.909 s | 3 |
+| Omit zero terms during schedule expansion | Both chain types | 4.784 s | 3 |
+| Combine adjacent loads | Omit zero terms | 4.804 s | 2 |
+| Omit redundant padding loads, stores and sums | Omit zero terms | 4.721 s | 3 |
+| Reuse the public terms in W[16] through W[19] | Padding changes | 4.652 s | 3 |
+
+Each prototype and the baseline signed one synthetic transaction repeatedly.
+The transaction changed on each launch. These short trials establish the
+direction of the larger effects. The separate FORS reduction loop gained
+only about 2 ms over the existing vectorized reduction, within the observed
+variation. The release keeps the Rust NEON reduction and drops the slower
+paired loads.
+
+### Why the fixed block helps
+
+The ARM [chain kernel](src/sha256x4.S) handles four equal-length WOTS
+chains or four FORS leaves. WOTS runs the PRF and 15 dependent hashes.
+FORS runs the PRF and one leaf hash. The intermediate results stay in
+vector registers between compressions. The caller clears the rolling
+schedule once per batch.
+
+Each message contains a 64-byte public seed block followed by a 22-byte
+address and a 16-byte value. SHA-256 padding makes words 10 through 14
+zero and word 15 equal to 816. [The Rust prefix constructor](src/neon.rs)
+computes the public terms for the first four expanded words. The kernel
+adds the remaining terms for each input, skips zero terms in the first
+expansion, then uses the full schedule for the final 32 rounds. All 64
+rounds contribute to the result. Generic SHA-256 and the streaming WOTS
+public-key hash retain full message expansion.
+
+## Earlier Passport Prime, ARMv7 assembly and WOTS at `59702f3be`, 2026-12-15
 
 The following device measurements predate the v2 cache authentication
 change. See [validation results](VALIDATION.md) for that change.
@@ -127,7 +196,7 @@ To compare the default and checked builds on a host, run `python3 tools/bench_si
 
 ## What is cleared
 
-The signer borrows the key fields and reuses the same seed reference across lanes. Volatile stores and compiler fences cover named SHA-256 schedules and block buffers, streaming state, HMAC pads and intermediates, WOTS chain scratch and temporary FORS preimages. The fused public-key path overwrites one schedule for each step, then clears the schedule and chain words at the end of each batch. Public tree nodes and returned signatures remain available. The session key stays live while the signer is open. Key records clear the secret on drop.
+The signer borrows the key fields and reuses the same seed reference across lanes. Volatile stores and compiler fences cover named SHA-256 schedules and block buffers, streaming state, HMAC pads and intermediates, WOTS chain scratch and temporary FORS preimages. The fused public-key path reuses one schedule and clears it at the end of each batch. Public tree nodes and returned signatures remain available. The session key stays live while the signer is open. Key records clear the secret on drop.
 
 In `fault-checks` builds, the signer independently rebuilds the FORS public key and the four lower XMSS roots using the seeds and WOTS address. The check precedes every WOTS-TW signature, including the top layer. A mismatch clears the partial signature and returns an error. The persistent top-tree cache holds authentication nodes. It does not contain the five messages to compare. See the [draft's fault guidance](https://github.com/SHRINCS/shrincs-bip/blob/4a01ad55578d83931ffa4b29f6a8931691725a12/SHRINCS.md#computation-faults).
 
@@ -142,7 +211,7 @@ after changing the compiler, build options or code.
 
 - **Public-seed midstate.** Compress `pk_seed[16] || zeros[48]` once. F, PRF and H then need one further block including padding.
 - **ARMv7 SHA-256.** The [Thumb-2 kernel](src/sha256x4.S) processes four independent messages at once. It rotates the working registers by renaming them, keeps two schedule words in q14 and q15 and expands the rest in a 16-word ring. AArch64 uses NEON intrinsics. The portable scalar implementation remains available for comparison.
-- **Prefix reuse.** WOTS and FORS reuse rounds 0–4 of each public address prefix with word 4 set to zero. Adding the actual word to both `a` and `e` before round 5 gives the exact state. The schedule retains the original words. All 64 rounds contribute. Streaming hashes retain all eight sums. Only a final block returning 16 bytes can omit four independent feed-forward additions.
+- **Prefix reuse.** WOTS and FORS reuse rounds 0–4 of each public address prefix with word 4 set to zero. Adding the actual word to both `a` and `e` before round 5 gives the exact state. The ARM chain kernel uses the public schedule terms described above. All 64 rounds contribute. Streaming hashes retain all eight sums. Only a final block returning 16 bytes can omit four independent feed-forward additions.
 - **WOTS public keys.** During SLH-DSA tree generation each lane handles a different leaf. For each of the 35 chains it computes the PRF and 15 dependent steps, then streams the public tips directly into four SHA-256 states. A 22-byte address and 560 bytes of tips fill nine whole blocks plus six bytes in the padded tenth block. Variable-length signing chains still stop at their specified indices.
 - **FORS.** Compute the PRF and leaf hash back to back, then combine children in the same 128 KiB public-node buffer. Convert authentication nodes and the final four nodes to bytes. Recompute the selected preimage per tree for the signature.
 - **Aligned input blocks.** An internal 16-byte-aligned block type allows word loads and byte reversal on the strict-alignment target.
@@ -153,7 +222,7 @@ after changing the compiler, build options or code.
 
 **Checked signing cache.** Keeping the last 64 public comparison values per layer on the host gave 60 hits in 60 lookups for immediate repeats and zero in 60 for fresh messages. This would disproportionately accelerate repeated benchmarks. The signer still recomputes each checked message.
 
-**WOTS-C grinding.** Reusing the 12 rounds preceding the counter saved less than a microsecond per median XMSS signature in two host comparisons. The extra code was left out. A specialized fixed-padding schedule also stayed out because it more than doubled the observed stack frame.
+**WOTS-C grinding.** Reusing the 12 rounds preceding the counter saved less than a microsecond per median XMSS signature in two host comparisons. The extra code was left out. An earlier fixed-padding prototype more than doubled the observed stack frame. The new ARM chain kernel uses the existing rolling schedule and needs no stack of its own.
 
 **Full child trees.** Retaining all 512 trees under the top layer would require 8,380,416 public-node bytes plus metadata. The optional partial cache above uses at most 131,072 root bytes, plus a 16-byte check per occupied slot, the slot table and heap overhead.
 

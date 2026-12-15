@@ -66,12 +66,19 @@ After running `tools/check_sha256.py`, use a Python environment with
 python3 tools/check_arm_sha256.py --nist target/armv7a-unknown-xous-elf/release/shrincs-signer
 ```
 
-The emulator invokes the assembly symbol directly. It checks 288 four-lane
+The emulator invokes both assembly entry points directly. It checks 288 four-lane
 batches against a separate Python compressor, checks memory boundaries and
 register clearing, and runs all 1,354 CAVP results through each lane of each
 mode. The streaming checks include every intermediate eight-word state.
-The two final-block modes must match the first 16 bytes. The emulator
-checks correctness only. Measure speed on Prime.
+The two final-block modes must match the first 16 bytes.
+
+For the chain entry point the test constructs the public prefixes and
+schedule terms independently, then compares every lane to full messages
+hashed with Python `hashlib`. It runs 96 four-lane batches each for chains
+within a WOTS key, adjacent WOTS keys and FORS leaves. The cases cover
+unaligned seeds, the last group of leaves and FORS indices on both sides
+of 65,536. The stack is unmapped and only the guarded schedule is writable.
+Measure speed on Prime.
 
 ### Comparing signer outputs
 

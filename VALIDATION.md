@@ -1,6 +1,48 @@
 # Validation record
 
-## 2026-12-15 Private-key binding for cache format v2
+## 2026-12-15 ARMv7 WOTS chains and FORS leaves
+
+The host model and engine tests passed in all eight configurations with the
+same counts as the v2 cache release below. The pinned SHRINCS reference
+matched all 4 keys and 16 signatures. The baseline at `6bc805203`, default,
+checked, scalar and partial-cache engines agreed on 22 SLH-DSA inputs
+including warm-up. Baseline, default and scalar agreed at all 256 XMSS
+indices. The host uses AArch64 NEON or portable scalar.
+
+The [linked ARM test](tools/check_arm_sha256.py) exercised the actual
+Thumb-2 code in each release and a temporary validation app. All five
+builds passed 288 four-lane compression batches, all 1,354 [NIST SHA-256
+CAVP results](https://csrc.nist.gov/projects/cryptographic-algorithm-validation-program/secure-hashing)
+in every lane and compression mode, and 288 four-lane chain batches
+against Python `hashlib`. These are developer tests.
+
+Separate emulator runs checked 192 Rust address prefixes per build and
+96 pairs of inputs per wrapper. Changing the seed left no differences in
+the sampled 4 KiB of stack or unexpected changes in the sampled volatile
+registers. The assembly ran with no mapped stack and cleared q4–q15 on
+return. These tests cannot establish complete erasure of all transient data.
+
+The temporary app on Passport Prime passed both bit and byte SHA-256
+suites, including all 200 Monte Carlo checkpoints. It matched scalar
+fixtures byte for byte for a public key, four XMSS indices and a stateless
+signature (8,465 bytes). A second comparison matched a public key and two
+stateless signatures for distinct messages under the same tree (11,602
+bytes). The tests used synthetic keys. Release packages omit the fixtures.
+
+All four signed archives matched their staged contents. The manifests
+read back from Passport matched the corresponding builds. On KeyOS 1.5.0
+all ten [release runs](tests/prime-chains-2026-12-15.csv) verified the
+5,777-byte signature and required no state writes. The saved next XMSS
+index remained 13 of 256. The default build was installed last.
+
+| Archive | SDK app hash |
+| --- | --- |
+| `shrincs-signer.app` | `33915c0d7a63fde5d8571ac3e76499eccdb0b047a563bce5adf5408af82234db` |
+| `shrincs-signer-checked.app` | `0c43d206098bea8b5ebfa3a796a0756a21112b52ba46eaadb06f9903f2501f34` |
+| `shrincs-signer-cache.app` | `590751e91396d5eaa226e4d623e143fd724b1164bb43a6afdd829d4759e6dee0` |
+| `shrincs-signer-checked-cache.app` | `bcf884e1d07c87dcc60acf40c5af01f4a01d2c02052388e83347e90537e4b0e5` |
+
+## Earlier 2026-12-15 private-key binding for cache format v2 at `6bc805203`
 
 The model and engine tests passed on the AArch64 host in eight configurations.
 The [test instructions](tests/README.md) cover the regression cases. The cache

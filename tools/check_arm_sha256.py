@@ -65,6 +65,82 @@ def vectors(lanes):
     return b"".join(pack("<4I", *v) for v in zip(*lanes))
 
 
+def expanded_prefix(words):
+    # Only the public summands of W16..19. The fourth word varies by lane.
+    def s0(x):
+        return ror(x, 7) ^ ror(x, 18) ^ (x >> 3)
+    def s1(x):
+        return ror(x, 17) ^ ror(x, 19) ^ (x >> 10)
+    w0, w1, w2, w3 = words
+    w17 = (w1 + s0(w2) + s1(816)) & MASK
+    return ((w0 + s0(w1)) & MASK, w17, (w2 + s0(w3)) & MASK, (w3 + s1(w17)) & MASK)
+
+
+def check_chains(cpu, entry, end, inputs, writable, sp):
+    """Verify fused WOTS and FORS chains against full hashlib digests."""
+    rng = random.Random(9091)
+    guard = bytes([0x5a]) * 4096
+    # Both WOTS address patterns use the same entry and mode.
+    for mode, adjacent in ((16, False), (16, True), (18, False)):
+        fors = mode == 18
+        for case in range(96):
+            public = rng.randbytes(16) + bytes(48)
+            state = compress(IV, public)
+            seed = rng.randbytes(16)
+            tree = rng.randrange(1 << 36)
+            layer = 0 if fors else case % 5
+            leaf = (0, 252, 256, 508)[case % 4] if adjacent else rng.randrange(512)
+            first = (0, 8191, 65532, 65536, 81916)[case % 5] if fors else 4 * (case % 9)
+            indices = [first + i if fors else min(34, first + i) for i in range(4)]
+            if adjacent:
+                indices = [case % 35] * 4
+
+            def prefix(kind):
+                addresses = [pack(">BQBI", layer, tree, kind, leaf + (i if adjacent else 0)) for i in range(4)]
+                words = [unpack(">4I", a + bytes(2)) for a in addresses]
+                # Four words, eight working vectors and four schedule vectors.
+                work = vectors(rounds(state, w + (0,)) for w in words)
+                schedule = vectors(expanded_prefix(w) for w in words)
+                return addresses, pack("<4I", *words[0]) + work + schedule
+
+            prf, prf_data = prefix(6 if fors else 5)
+            chain, hash_data = prefix(3 if fors else 0)
+            offset = 16 + (case % 2) * 8
+            cpu.mem_write(writable, guard)
+            assert len(prf_data) == len(hash_data) == 208
+            seed_ptr = inputs + 768 + case % 16
+            cpu.mem_write(inputs + 256, pack("<8I", *state))
+            cpu.mem_write(inputs + 288, prf_data + hash_data)
+            cpu.mem_write(inputs + 704, pack("<4I", *indices))
+            cpu.mem_write(seed_ptr, seed)
+            regs = [inputs + 256, inputs + 288, writable + offset, mode, inputs, inputs + 496,
+                    6, 7, seed_ptr, 9, inputs + 704, 11]
+            for i, value in enumerate(regs):
+                cpu.reg_write(arm.UC_ARM_REG_R0 + i, value)
+            for i in range(16):
+                cpu.reg_write(arm.UC_ARM_REG_Q0 + i, (i + 1) << 100)
+            cpu.reg_write(arm.UC_ARM_REG_SP, sp)
+            cpu.reg_write(arm.UC_ARM_REG_LR, end | 1)
+            cpu.emu_start(entry | 1, end, count=100000)
+            assert cpu.reg_read(arm.UC_ARM_REG_PC) == end and cpu.reg_read(arm.UC_ARM_REG_SP) == sp
+            for i in (2, 5, 6, 7, 9, 10, 11):
+                assert cpu.reg_read(arm.UC_ARM_REG_R0 + i) == regs[i], ("chain ABI", mode, i)
+            page = cpu.mem_read(writable, 4096)
+            page[offset:offset + 256] = guard[offset:offset + 256]
+            assert page == guard, "chain write outside schedule"
+            q = [cpu.reg_read(arm.UC_ARM_REG_Q0 + i) for i in range(16)]
+            assert not any(q[4:]), "chain register wipe"
+            for lane, index in enumerate(indices):
+                addr = pack(">II", 0, index) if fors else pack(">II", index, 0)
+                node = hashlib.sha256(public + prf[lane] + addr + seed).digest()[:16]
+                for step in range(1 if fors else 15):
+                    suffix = addr if fors else pack(">II", index, step)
+                    node = hashlib.sha256(public + chain[lane] + suffix + node).digest()[:16]
+                got = pack(">4I", *((word >> (32 * lane)) & MASK for word in q[:4]))
+                assert got == node, ("chain", mode, case, lane)
+        print(f"PASS chain mode {mode}, adjacent={adjacent}, 96 batches x 4 lanes against hashlib, ABI and clearing")
+
+
 def kernel(path):
     with path.open("rb") as file:
         elf = ELFFile(file)
@@ -75,7 +151,13 @@ def kernel(path):
         symbol, = symbols
         section = elf.get_section(symbol["st_shndx"])
         start = (symbol["st_value"] & ~1) - section["sh_addr"]
-        code = section.data()[start:start + symbol["st_size"]]
+        chain, = table.get_symbol_by_name("shrincs_chain4")
+        assert chain["st_shndx"] == symbol["st_shndx"]
+        chain_offset = (chain["st_value"] & ~1) - section["sh_addr"] - start
+        # Both routines share branches. Preserve the linked displacement.
+        assert chain_offset >= symbol["st_size"]
+        size = chain_offset + chain["st_size"]
+        code = section.data()[start:start + size]
 
     # Only the schedule and streaming state are writable. Leave SP unmapped.
     entry, end, inputs, writable, sp = 0x10000, 0x20000, 0x30000, 0x40000, 0x50000
@@ -88,6 +170,8 @@ def kernel(path):
     cpu.mem_map(inputs, 4096, uc.UC_PROT_READ)
     cpu.mem_write(inputs, pack("<64I", *K))
     cpu.mem_map(writable, 4096, uc.UC_PROT_READ | uc.UC_PROT_WRITE)
+
+    check_chains(cpu, entry + chain_offset, end, inputs, writable, sp)
 
     def run(states, blocks, mode, case):
         # Cover both possible 8-byte alignments for the state and schedule.

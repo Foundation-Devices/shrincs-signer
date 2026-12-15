@@ -288,15 +288,19 @@ unsafe fn finish(digest: [uint32x4_t; 4]) -> [[u8; 16]; 4] {
 
 // Precompute rounds 0..4 for each lane, setting W[4] to zero. Its real
 // value only adds to a and e at the end of round 4. Both backends add
-// it back before round 5 and expand the original words in the ring.
+// it back before round 5. The ARM chain kernel also reuses public terms
+// in the first four expanded words of the schedule.
 #[cfg(all(
     any(target_arch = "arm", target_arch = "aarch64"),
     target_feature = "neon",
     not(feature = "force-scalar")
 ))]
+#[repr(C)]
 struct AddressPrefix {
     words: [u32; 4],
     working: [uint32x4_t; 8],
+    #[cfg(target_arch = "arm")]
+    schedule: [[u32; 4]; 4],
 }
 
 #[cfg(all(
@@ -314,9 +318,10 @@ impl AddressPrefix {
         }
         // Neighboring WOTS leaves change the high half of W[3]. Their
         // keypair indices are in 0..512. All other batches share W[3].
-        let states: [[u32; 8]; 4] = std::array::from_fn(|lane| {
-            let offset = if adjacent { (lane as u32) << 16 } else { 0 };
-            let state = super::sha256_round(shared, SHA256_K[3], words[3] + offset);
+        let w3: [u32; 4] =
+            std::array::from_fn(|lane| words[3] + if adjacent { (lane as u32) << 16 } else { 0 });
+        let states = w3.map(|word| {
+            let state = super::sha256_round(shared, SHA256_K[3], word);
             super::sha256_round(state, SHA256_K[4], 0)
         });
         let working = std::array::from_fn(|i| {
@@ -324,12 +329,33 @@ impl AddressPrefix {
             // SAFETY: four initialized u32 values on a NEON target.
             unsafe { vld1q_u32(lanes.as_ptr()) }
         });
-        Self { words, working }
+        // A chain hashes 64 seed bytes, a 22-byte address and a 16-byte
+        // payload. W[10] through W[14] are zero and W[15] is 816 bits.
+        // To finish W[16..=19] the kernel adds W[9], zero, s1(W[16])
+        // and s0(W[4]) respectively. The other terms are public and fixed.
+        #[cfg(target_arch = "arm")]
+        let schedule = {
+            let s0 = |x: u32| x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+            let s1 = |x: u32| x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10);
+            let w17 = words[1].wrapping_add(s0(words[2])).wrapping_add(s1(816));
+            [
+                [words[0].wrapping_add(s0(words[1])); 4],
+                [w17; 4],
+                w3.map(|w| words[2].wrapping_add(s0(w))),
+                w3.map(|w| w.wrapping_add(s1(w17))),
+            ]
+        };
+        Self {
+            words,
+            working,
+            #[cfg(target_arch = "arm")]
+            schedule,
+        }
     }
 }
 
-/// One PRF plus 15 hash steps per WOTS chain. Every step overwrites the
-/// entire schedule. Erase it once after the batch, and only export public tips.
+/// One PRF plus 15 hash steps per WOTS chain. Clear the rolling schedule
+/// once after the batch and only export public tips.
 #[cfg(all(
     any(target_arch = "arm", target_arch = "aarch64"),
     target_feature = "neon",
@@ -523,7 +549,49 @@ unsafe fn clear_vectors<const L: usize>(w: &mut [uint32x4_t; L]) {
 // Keep the seed inside this batch. Inlining into the outer loop can hoist
 // copies of the packed seed onto the ARMv7 stack across multiple batches.
 #[cfg(all(
-    any(target_arch = "arm", target_arch = "aarch64"),
+    target_arch = "arm",
+    target_feature = "neon",
+    not(feature = "force-scalar")
+))]
+#[inline(never)]
+unsafe fn chain_tips4<const FORS: bool, const LEAVES: bool>(
+    initial: &[u32; 8],
+    prf: &AddressPrefix,
+    hash: &AddressPrefix,
+    indices: &[u32; 4],
+    seed: &[u8; 16],
+) -> [uint32x4_t; 4] {
+    const { assert!(!(FORS && LEAVES)) };
+    let mut w = [vdupq_n_u32(0); 16];
+    let (a, b, c, d);
+    const { assert!(std::mem::offset_of!(AddressPrefix, working) == 16) };
+    const { assert!(std::mem::offset_of!(AddressPrefix, schedule) == 144) };
+    // SAFETY: the references cover all loads and only w is writable.
+    // The prefix offsets above match the assembler. WOTS uses the
+    // same mode for both layouts since the lane offsets are already
+    // in the prefixes. Declare all clobbers including lr and r12.
+    core::arch::asm!(
+        "bl shrincs_chain4",
+        inout("r0") initial.as_ptr() => _,
+        inout("r1") prf => _,
+        in("r2") w.as_mut_ptr(),
+        inout("r3") if FORS { 18u32 } else { 16u32 } => _,
+        inout("r4") SHA256_K.as_ptr() => _,
+        in("r5") hash,
+        in("r10") indices.as_ptr(),
+        inout("r8") seed.as_ptr() => _,
+        out("r12") _, out("lr") _,
+        out("q0") a, out("q1") b, out("q2") c, out("q3") d,
+        out("q4") _, out("q5") _, out("q6") _, out("q7") _,
+        out("q8") _, out("q9") _, out("q10") _, out("q11") _,
+        out("q12") _, out("q13") _, out("q14") _, out("q15") _,
+    );
+    clear_vectors(&mut w);
+    [a, b, c, d]
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
     target_feature = "neon",
     not(feature = "force-scalar")
 ))]
