@@ -1,9 +1,25 @@
 # Validation record
 
+## Full benchmark
+
+The [Passport Prime results](PERFORMANCE.md#passport-prime-full-benchmark-2026-12-18)
+cover balanced depths 8 and 10. The temporary keys use the same key generation
+routine as the saved session. The saved session still uses depth 8 and commits
+the cache before the key. Benchmark runs do not access the saved state or
+reserve any of its XMSS leaves.
+
+The [reviewed sources](proofs/reviewed.sha256) include the shared key
+generation routine and subsequent lint fixes. The public key fields retain
+their byte offsets and the NEON loops retain their lane order. The Rust
+extractor checks that the scalar loader visits exactly the first 16 schedule
+words, producing the same Lean model. The benchmark harness tests both depths,
+invalid settings and an interrupted multi-run measurement. Timing and UI
+behavior are outside the Lean proofs.
+
 ## 2026-12-15 Lean and release validation
 
 The [proof project](proofs/README.md) applies to the four [recorded source
-files](proofs/reviewed.sha256) from `46b75f01579013c535bd0bd5a682c0b028aae25e`.
+files](https://github.com/Foundation-Devices/shrincs-signer/blob/ff0479ac3e945d225f969f88f35d6602155d4a68/proofs/reviewed.sha256) from `46b75f01579013c535bd0bd5a682c0b028aae25e`.
 The proof changes leave the executable code unchanged.
 
 - Lean 4.36.0 checked the pinned SHA-256 equivalence and SHRINCS libraries

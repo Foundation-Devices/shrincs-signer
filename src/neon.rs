@@ -223,14 +223,14 @@ unsafe fn compress_vectors<const FIRST: usize>(
         a = vaddq_u32(t1, t2);
     };
     if FIRST == 5 {
-        for i in 5..8 {
-            round(i, w[i]);
+        for (i, &word) in w[5..8].iter().enumerate() {
+            round(5 + i, word);
         }
     }
     let start = if FIRST == 5 { 8 } else { 0 };
     for base in (start..16).step_by(4) {
-        for i in base..base + 4 {
-            round(i, w[i]);
+        for (i, &word) in w[base..base + 4].iter().enumerate() {
+            round(base + i, word);
         }
     }
     // Eight rounds restore the working-state order. Each group occupies
@@ -492,9 +492,9 @@ pub(super) fn fors_subtrees(
             ));
         }
         let mut w = [vdupq_n_u32(0); 16];
-        for level in 0..HEIGHT - 2 {
+        for (level, auth_node) in auth[..HEIGHT - 2].iter_mut().enumerate() {
             let sibling = ((target as usize) >> level) ^ 1;
-            auth[level] = finish(nodes[sibling / 4])[sibling % 4];
+            *auth_node = finish(nodes[sibling / 4])[sibling % 4];
             // Each group combines eight children into four parents. All
             // inputs are read before the in-place write to a lower index.
             let height = level + 1;
@@ -502,8 +502,8 @@ pub(super) fn fors_subtrees(
                 let first = (base >> height) + (4 * group) as u32;
                 let ids = [first, first + 1, first + 2, first + 3];
                 let index = vld1q_u32(ids.as_ptr());
-                for i in 0..4 {
-                    w[i] = vdupq_n_u32(tree.words[i]);
+                for (word, &prefix) in w.iter_mut().zip(&tree.words) {
+                    *word = vdupq_n_u32(prefix);
                 }
                 // Address bytes 14..22 contain height and global node index.
                 w[4] = vorrq_u32(vdupq_n_u32((height as u32) << 16), vshrq_n_u32::<16>(index));
@@ -633,8 +633,8 @@ unsafe fn chain_tips4<const FORS: bool, const LEAVES: bool>(
         } else {
             vdupq_n_u32(round.saturating_sub(1) << 16)
         };
-        for i in 0..4 {
-            w[i] = vdupq_n_u32(addr.words[i]);
+        for (word, &prefix) in w.iter_mut().zip(&addr.words) {
+            *word = vdupq_n_u32(prefix);
         }
         // The 16-byte payload straddles words 5 through 9.
         w[4] = word4;
@@ -683,14 +683,10 @@ mod tests {
                 std::array::from_fn(|i| (case as u8).wrapping_add((i * 13 + lane * 71) as u8))
             }));
             let actual = compress4_16(initial, &blocks);
-            for lane in 0..4 {
+            for (lane, digest) in actual.iter().enumerate() {
                 let mut expected = initial;
                 super::super::sha256_compress(&mut expected, &blocks.0[lane]);
-                assert_eq!(
-                    actual[lane],
-                    first_16(&expected),
-                    "case {case}, lane {lane}"
-                );
+                assert_eq!(*digest, first_16(&expected), "case {case}, lane {lane}");
             }
         }
     }

@@ -1,8 +1,28 @@
 // SPDX-FileCopyrightText: 2026 Foundation Devices, Inc. <hello@foundation.xyz>
 // SPDX-License-Identifier: MIT
 
+export struct PathMetrics {
+    uncached: string,
+    cached: string,
+    verify: string,
+    bytes: string,
+}
+
+export struct BenchmarkReport {
+    depth: int,
+    rounds: int,
+    keygen: string,
+    seed: string,
+    xmss-tree: string,
+    slh-tree: string,
+    cache-size: string,
+    xmss: PathMetrics,
+    slh: PathMetrics,
+}
+
 export global AppState {
-    // 0 setup, 1 transaction, 2 signing, 3 result, 4 index, 5 key details.
+    // 0 setup, 1 transaction, 2 signing, 3 result, 4 index, 5 key details,
+    // 6 benchmark options, 7 benchmark report.
     in-out property <int> page: 0;
     in-out property <bool> busy: false;
     in-out property <string> busy-title;
@@ -27,6 +47,8 @@ export global AppState {
     in-out property <string> keygen-total: "—";
     in-out property <string> cache-size: "—";
     in-out property <string> backend: "Detecting";
+    in-out property <string> platform;
+    in-out property <BenchmarkReport> report;
     in-out property <string> last-xmss: "Not measured";
     in-out property <string> last-slh: "Not measured";
     in-out property <string> result-title;
@@ -43,6 +65,7 @@ export global AppState {
 
 export global Callbacks {
     callback generate-key();
+    callback run-benchmark(int, int);
     callback create-transaction(int);
     callback sign(bool);
     callback back();

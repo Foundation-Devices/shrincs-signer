@@ -9,8 +9,8 @@ use std::time::Instant;
 
 use crate::shrincs::{
     erase_secret, sha256, shrincs_keygen_cached, shrincs_pubkey_from_seckey, shrincs_sign_cached,
-    shrincs_verify, FxmssStructure, SignaturePath, TreeCache, TreeShape, SHRINCS_PUBKEY_SIZE,
-    SHRINCS_SECKEY_SIZE,
+    shrincs_verify, FxmssStructure, GeneratedKey, SignaturePath, TreeCache, TreeShape,
+    SHRINCS_PUBKEY_SIZE, SHRINCS_SECKEY_SIZE,
 };
 
 pub const CAPACITY: u32 = 256;
@@ -189,10 +189,10 @@ impl Session {
     /// Discard all RAM entries and require a reload from durable state.
     pub fn check_cache(&mut self) -> Result<(), String> {
         if self.record.validate().is_err()
-            || !self
+            || self
                 .cache
                 .as_ref()
-                .is_some_and(|c| c.check_key(&self.record.secret).is_ok())
+                .is_none_or(|c| c.check_key(&self.record.secret).is_err())
         {
             self.cache = None;
             return Err("Key or cache mismatch. Reopen the app to reload the saved key.".into());
@@ -208,11 +208,12 @@ fn save_cache(store: &impl Store, record: &KeyRecord, cache: &TreeCache) -> Resu
     store.write(CACHE_FILE, &bytes)
 }
 
-/// RNG is supplied by the app, which uses the Passport TRNG through getrandom.
-pub fn generate_session(
-    store: &impl Store,
+/// Shared timing boundary for saved and temporary keys. The caller must clear
+/// the returned secret after use. AppData writes are outside this function.
+pub(crate) fn generate_key(
+    tree: FxmssStructure,
     random: impl FnOnce(&mut [u8]) -> Result<(), String>,
-) -> Result<Session, String> {
+) -> Result<(GeneratedKey, KeygenTimes), String> {
     let started = Instant::now();
     let seed_started = Instant::now();
     let mut seed = [0u8; 48];
@@ -221,15 +222,23 @@ pub fn generate_session(
         return Err(error);
     }
     let seed_us = micros(seed_started);
-    let generated = shrincs_keygen_cached(&seed, structure());
+    let generated = shrincs_keygen_cached(&seed, tree);
     erase_secret(&mut seed);
-    let mut generated = generated.map_err(|e| format!("Key generation failed: {e:?}"))?;
+    let generated = generated.map_err(|e| format!("Key generation failed: {e:?}"))?;
     let times = KeygenTimes {
         seed_us,
         xmss_us: generated.stateful_us.min(u64::MAX as u128) as u64,
         slh_us: generated.stateless_us.min(u64::MAX as u128) as u64,
         total_us: micros(started),
     };
+    Ok((generated, times))
+}
+
+pub fn generate_session(
+    store: &impl Store,
+    random: impl FnOnce(&mut [u8]) -> Result<(), String>,
+) -> Result<Session, String> {
+    let (mut generated, times) = generate_key(structure(), random)?;
     let record = KeyRecord {
         secret: generated.seckey,
         public: generated.pubkey,

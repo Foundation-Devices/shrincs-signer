@@ -20,6 +20,7 @@ class NegativeControls(unittest.TestCase):
         for before, after in [
             ("0x428a2f98", "0x428a2f99"),
             ("e.rotate_right(6)", "e.rotate_right(7)"),
+            ("w[..16].iter_mut()", "w[..15].iter_mut()"),
             ("w[i - 15].rotate_right(7)", "w[i - 14].rotate_right(7)"),
             ("wrapping_add(k)", "wrapping_sub(k)"),
         ]:

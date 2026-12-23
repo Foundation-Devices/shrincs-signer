@@ -33,13 +33,22 @@ jobs:
           proof-tools/bin/pip install --only-binary=:all: capstone==5.0.6 pyelftools==0.32 unicorn==2.1.4
           echo "$RUNNER_TEMP/proof-tools/bin" >> "$GITHUB_PATH"
       - name: Check scalar extraction and ARMv7 symbolic execution
+        env:
+          # Lean prepends its own Clang, which cannot assemble the ARM kernel.
+          CLANG: /usr/bin/clang
         run: |
           mkdir -p target/formal
-          clang --target=armv7a-none-eabi -mthumb -mfpu=neon -c src/sha256x4.S -o target/formal/kernel.o
+          "$CLANG" --target=armv7a-none-eabi -mthumb -mfpu=neon -c src/sha256x4.S -o target/formal/kernel.o
           python3 tools/check_rust_proofs.py
           python3 tools/check_arm_proofs.py target/formal/kernel.o
           python3 tools/test_proof_checks.py
           sha256sum -c proofs/reviewed.sha256
+      - name: Run benchmark and application model tests
+        run: |
+          for suite in model_harness model_integration; do
+            rustc --edition=2021 --test -O "tests/$suite.rs" -o "target/formal/$suite"
+            "target/formal/$suite"
+          done
       - name: Check SHA-256 and SHRINCS proofs and audit axioms
         working-directory: proofs
         run: |

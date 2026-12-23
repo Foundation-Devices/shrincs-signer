@@ -256,9 +256,9 @@ fn sha256_round([a, b, c, d, e, f, g, h]: [u32; 8], k: u32, word: u32) -> [u32; 
 #[inline(always)]
 fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
-    for i in 0..16 {
+    for (i, word) in w[..16].iter_mut().enumerate() {
         let j = i * 4;
-        w[i] = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
+        *word = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
     }
     for i in 16..64 {
         let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -514,11 +514,6 @@ fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
 // Utilities & ADRS serialization
 // ---------------------------------------------------------------------------
 
-#[inline]
-const fn ceildiv(a: usize, b: usize) -> usize {
-    (a + b - 1) / b
-}
-
 /// Normative `base_2b` decomposition (handles 4-bit WOTS & 13-bit FORS).
 fn base_2b(x: &[u8], b: usize, out_len: usize) -> Vec<u32> {
     let mut out = vec![0u32; out_len];
@@ -527,7 +522,7 @@ fn base_2b(x: &[u8], b: usize, out_len: usize) -> Vec<u32> {
     let mut total: u64 = 0;
 
     for slot in &mut out {
-        let refills = if b > bits { ceildiv(b - bits, 8) } else { 0 };
+        let refills = b.saturating_sub(bits).div_ceil(8);
         for _ in 0..refills {
             let byte = if j < x.len() { x[j] as u64 } else { 0 };
             total = (total << 8) + byte;
@@ -623,14 +618,19 @@ fn prf_msg_sl(
     out
 }
 
+/// Public components borrowed from the encoded signing or verification key.
+struct PublicKeyRef<'a> {
+    pk_seed: &'a [u8; N],
+    sl_root: &'a [u8; N],
+    sf_root: &'a [u8; N],
+}
+
 fn h_msg_sf(
     r: &[u8; N],
-    pk_seed: &[u8; N],
-    sf_root: &[u8; N],
+    public: &PublicKeyRef<'_>,
     leaf_height: u8,
     leaf_index: u64,
     ctx: &[u8],
-    sl_root: &[u8; N],
     msg: &[u8],
 ) -> [u8; 32] {
     let mut leaf = [0u8; 9];
@@ -640,18 +640,18 @@ fn h_msg_sf(
 
     let mut inner = Sha256::new();
     inner.update(r);
-    inner.update(pk_seed);
-    inner.update(sf_root);
+    inner.update(public.pk_seed);
+    inner.update(public.sf_root);
     inner.update(&leaf);
     inner.update(&prefix);
     inner.update(ctx);
-    inner.update(sl_root);
+    inner.update(public.sl_root);
     inner.update(msg);
     let inner_hash = inner.finalize();
 
     let mut outer = Sha256::new();
     outer.update(r);
-    outer.update(pk_seed);
+    outer.update(public.pk_seed);
     outer.update(&inner_hash);
     outer.update(&leaf);
     outer.finalize()
@@ -688,15 +688,14 @@ fn prf_msg_sf(
 #[inline]
 fn wots_tw_chain_iter(
     mut node: [u8; N],
-    start: u32,
-    stop: u32,
+    steps: std::ops::Range<u32>,
     mid: &PkSeedMidstate,
     layer: u8,
     tree_address: u64,
     keypair_index: u32,
     chain_index: u32,
 ) -> [u8; N] {
-    for j in start..stop {
+    for j in steps {
         let adrs = pack_adrs(
             layer,
             tree_address,
@@ -766,11 +765,11 @@ fn wots_elements(
             let mut next = [[0; N]; 4];
             let max_stop = *stops[first..first + count].iter().max().unwrap();
             for step in 0..max_stop {
-                for lane in 0..4 {
-                    adrs[lane] = hash_base;
-                    adrs[lane][14..18]
+                for (lane, address) in adrs.iter_mut().enumerate() {
+                    *address = hash_base;
+                    address[14..18]
                         .copy_from_slice(&((first + lane.min(count - 1)) as u32).to_be_bytes());
-                    adrs[lane][18..22].copy_from_slice(&(step as u32).to_be_bytes());
+                    address[18..22].copy_from_slice(&(step as u32).to_be_bytes());
                 }
                 next = mid.hash_adrs_short4(&adrs, nodes.each_ref());
                 for lane in 0..4 {
@@ -920,8 +919,7 @@ fn wots_tw_pubkey_from_sig(
         node.copy_from_slice(&signature[i * N..(i + 1) * N]);
         let tip = wots_tw_chain_iter(
             node,
-            indexes[i] as u32,
-            15,
+            indexes[i] as u32..15,
             mid,
             layer,
             tree_address,
@@ -971,8 +969,8 @@ fn wots_c_grind_to_constant_sum(
         for first in (0u32..65536).step_by(4) {
             let hashes = mid.hash_grind4(&prefix, message_digest, first as u16);
             // Lowest valid counter is mandatory, including inside a SIMD batch.
-            for lane in 0..4 {
-                let indexes = base_16_nibbles(&hashes[lane]);
+            for (lane, hash) in hashes.iter().enumerate() {
+                let indexes = base_16_nibbles(hash);
                 if indexes.iter().map(|&v| v as u32).sum::<u32>() == WOTS_C_CONSTANT_SUM {
                     return Ok(((first + lane as u32) as u16, indexes));
                 }
@@ -1549,8 +1547,7 @@ fn fxmss_sign(
     leaf_index: u64,
     leaf_height: u8,
     mid: &PkSeedMidstate,
-    tree_balanced: bool,
-    tree_depth: u8,
+    tree: FxmssStructure,
     cache: Option<&TreeCache>,
 ) -> Result<Vec<u8>, ShrincsError> {
     let leaf_depth = (FXMSS_HEIGHT - leaf_height) as usize;
@@ -1560,8 +1557,8 @@ fn fxmss_sign(
         mid,
         leaf_height,
         leaf_index,
-        tree_balanced,
-        tree_depth,
+        tree.is_balanced(),
+        tree.depth,
     )?;
 
     let mut sig = Vec::with_capacity(2 + WOTS_C_CHAINS_SIZE + leaf_depth * N);
@@ -1578,8 +1575,8 @@ fn fxmss_sign(
                 sibling_index,
                 sibling_height,
                 mid,
-                tree_balanced,
-                tree_depth,
+                tree.is_balanced(),
+                tree.depth,
             )
         };
         sig.extend_from_slice(&node);
@@ -1818,8 +1815,8 @@ fn fors_sign_and_pk(
         );
         sig.extend_from_slice(&preimage);
         wipe(&mut preimage, 0);
-        for level in 0..SPHX_FORS_HEIGHT {
-            sig.extend_from_slice(&auth[level]);
+        for node in &auth {
+            sig.extend_from_slice(node);
         }
         roots[i * N..(i + 1) * N].copy_from_slice(&root);
     }
@@ -1923,12 +1920,15 @@ fn slh_dsa_sign(
     ctx: &[u8],
     sk_seed: &[u8; N],
     sk_prf: &[u8; N],
-    pk_seed: &[u8; N],
-    sl_root: &[u8; N],
-    sf_root: &[u8; N],
+    public: &PublicKeyRef<'_>,
     opt_rand: Option<&[u8; N]>,
     cache: Option<&TreeCache>,
 ) -> Result<Vec<u8>, ShrincsError> {
+    let PublicKeyRef {
+        pk_seed,
+        sl_root,
+        sf_root,
+    } = *public;
     let mid = PkSeedMidstate::new(pk_seed);
     let rand_in = opt_rand.unwrap_or(pk_seed);
     let r = prf_msg_sl(sk_prf, rand_in, ctx, sf_root, message);
@@ -1958,17 +1958,15 @@ fn slh_dsa_sign(
     Ok(out)
 }
 
-fn slh_dsa_verify(
-    message: &[u8],
-    signature: &[u8],
-    ctx: &[u8],
-    pk_seed: &[u8; N],
-    sl_root: &[u8; N],
-    sf_root: &[u8; N],
-) -> bool {
+fn slh_dsa_verify(message: &[u8], signature: &[u8], ctx: &[u8], public: &PublicKeyRef<'_>) -> bool {
     if signature.len() != SPHX_SIGNATURE_SIZE {
         return false;
     }
+    let PublicKeyRef {
+        pk_seed,
+        sl_root,
+        sf_root,
+    } = *public;
     let mid = PkSeedMidstate::new(pk_seed);
     let mut r = [0u8; N];
     r.copy_from_slice(&signature[..N]);
@@ -2380,7 +2378,7 @@ pub fn expected_signature_size(sf_structure: FxmssStructure, state_ctr: Option<u
         None => SHRINCS_SL_SIGNATURE_SIZE,
         Some((_, leaf_height)) => {
             let leaf_depth = (FXMSS_HEIGHT - leaf_height) as usize;
-            let leaf_index_size = ceildiv(leaf_depth.min(FXMSS_INDEX_BITS), 8);
+            let leaf_index_size = leaf_depth.min(FXMSS_INDEX_BITS).div_ceil(8);
             1 + N + leaf_index_size + 2 + WOTS_C_CHAINS_SIZE + leaf_depth * N
         }
     }
@@ -2432,18 +2430,18 @@ fn shrincs_sign_impl(
 
     let sk_seed: &[u8; N] = seckey[..16].try_into().unwrap();
     let sk_prf: &[u8; N] = seckey[16..32].try_into().unwrap();
-    let pk_seed: &[u8; N] = seckey[32..48].try_into().unwrap();
-    let sl_root: &[u8; N] = seckey[48..64].try_into().unwrap();
+    let public = PublicKeyRef {
+        pk_seed: seckey[32..48].try_into().unwrap(),
+        sl_root: seckey[48..64].try_into().unwrap(),
+        sf_root: seckey[66..82].try_into().unwrap(),
+    };
     let sf_structure = FxmssStructure::from_bytes([seckey[64], seckey[65]])?;
-    let sf_root: &[u8; N] = seckey[66..82].try_into().unwrap();
 
     let leaf_position = shrincs_sf_leaf_select(sf_structure, state_ctr);
 
     let Some((leaf_index, leaf_height)) = leaf_position else {
         // Stateless fallback path
-        let slh_sig = slh_dsa_sign(
-            message, ctx, sk_seed, sk_prf, pk_seed, sl_root, sf_root, opt_rand, cache,
-        )?;
+        let slh_sig = slh_dsa_sign(message, ctx, sk_seed, sk_prf, &public, opt_rand, cache)?;
         let mut sig = Vec::with_capacity(SHRINCS_SL_SIGNATURE_SIZE);
         sig.push(FXMSS_HEIGHT);
         sig.extend_from_slice(&slh_sig);
@@ -2451,39 +2449,29 @@ fn shrincs_sign_impl(
     };
 
     // Stateful FXMSS path
-    let mid = PkSeedMidstate::new(pk_seed);
+    let mid = PkSeedMidstate::new(public.pk_seed);
     let r = prf_msg_sf(
         sk_prf,
-        pk_seed,
+        public.pk_seed,
         leaf_height,
         leaf_index,
         ctx,
-        sl_root,
+        public.sl_root,
         message,
     );
-    let message_digest = h_msg_sf(
-        &r,
-        pk_seed,
-        sf_root,
-        leaf_height,
-        leaf_index,
-        ctx,
-        sl_root,
-        message,
-    );
+    let message_digest = h_msg_sf(&r, &public, leaf_height, leaf_index, ctx, message);
     let fxmss_sig = fxmss_sign(
         &message_digest,
         sk_seed,
         leaf_index,
         leaf_height,
         &mid,
-        sf_structure.is_balanced(),
-        sf_structure.depth,
+        sf_structure,
         cache,
     )?;
 
     let leaf_depth = FXMSS_HEIGHT - leaf_height;
-    let leaf_index_size = ceildiv((leaf_depth as usize).min(FXMSS_INDEX_BITS), 8);
+    let leaf_index_size = (leaf_depth as usize).min(FXMSS_INDEX_BITS).div_ceil(8);
     let leaf_index_be = leaf_index.to_be_bytes();
 
     let mut sig = Vec::with_capacity(1 + N + leaf_index_size + fxmss_sig.len());
@@ -2513,17 +2501,16 @@ pub fn shrincs_verify(
         return false;
     }
 
-    let mut pk_seed = [0u8; N];
-    let mut sl_root = [0u8; N];
-    let mut sf_root = [0u8; N];
-    pk_seed.copy_from_slice(&pubkey[0..16]);
-    sl_root.copy_from_slice(&pubkey[16..32]);
-    sf_root.copy_from_slice(&pubkey[32..48]);
+    let public = PublicKeyRef {
+        pk_seed: pubkey[0..16].try_into().unwrap(),
+        sl_root: pubkey[16..32].try_into().unwrap(),
+        sf_root: pubkey[32..48].try_into().unwrap(),
+    };
 
     let indicator = signature[0];
 
     if indicator == FXMSS_HEIGHT {
-        return slh_dsa_verify(message, &signature[1..], ctx, &pk_seed, &sl_root, &sf_root);
+        return slh_dsa_verify(message, &signature[1..], ctx, &public);
     }
 
     if !(SHRINCS_SF_SIGNATURE_SIZE_MIN..=SHRINCS_SF_SIGNATURE_SIZE_MAX).contains(&signature.len()) {
@@ -2534,7 +2521,7 @@ pub fn shrincs_verify(
     r.copy_from_slice(&signature[1..17]);
     let leaf_height = indicator;
     let leaf_depth = (FXMSS_HEIGHT - leaf_height) as usize;
-    let leaf_index_size = ceildiv(leaf_depth.min(FXMSS_INDEX_BITS), 8);
+    let leaf_index_size = leaf_depth.min(FXMSS_INDEX_BITS).div_ceil(8);
     if signature.len() < 17 + leaf_index_size {
         return false;
     }
@@ -2553,19 +2540,10 @@ pub fn shrincs_verify(
         return false;
     }
 
-    let message_digest = h_msg_sf(
-        &r,
-        &pk_seed,
-        &sf_root,
-        leaf_height,
-        leaf_index,
-        ctx,
-        &sl_root,
-        message,
-    );
-    let mid = PkSeedMidstate::new(&pk_seed);
+    let message_digest = h_msg_sf(&r, &public, leaf_height, leaf_index, ctx, message);
+    let mid = PkSeedMidstate::new(public.pk_seed);
     match fxmss_pubkey_from_sig(leaf_index, leaf_height, fxmss_sig, &message_digest, &mid) {
-        Some(root) => root == sf_root,
+        Some(root) => &root == public.sf_root,
         None => false,
     }
 }
@@ -2584,7 +2562,7 @@ pub fn inspect_signature_path(signature: &[u8]) -> Option<SignaturePath> {
     {
         let leaf_height = indicator;
         let leaf_depth = FXMSS_HEIGHT - leaf_height;
-        let leaf_index_size = ceildiv((leaf_depth as usize).min(FXMSS_INDEX_BITS), 8);
+        let leaf_index_size = (leaf_depth as usize).min(FXMSS_INDEX_BITS).div_ceil(8);
         if signature.len() < 17 + leaf_index_size {
             return None;
         }
@@ -2718,11 +2696,8 @@ mod tests {
         let digest = sha256(b"four independent grinding counters");
         for first in [0, 4, 132, 65532] {
             let hashes = mid.hash_grind4(&prefix, &digest, first);
-            for lane in 0..4 {
-                assert_eq!(
-                    hashes[lane],
-                    mid.hash_grind(&prefix, &digest, first + lane as u16)
-                );
+            for (lane, hash) in hashes.iter().enumerate() {
+                assert_eq!(*hash, mid.hash_grind(&prefix, &digest, first + lane as u16));
             }
         }
     }

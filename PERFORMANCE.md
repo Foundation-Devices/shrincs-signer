@@ -1,5 +1,37 @@
 # SHA-256 and signing performance
 
+## Passport Prime, full benchmark, 2026-12-18
+
+The default release on KeyOS 1.5.0 generated a fresh depth-8 key in
+**1.453 s** and signed with cached SLH-DSA in **4.652 s**. Raising the
+balanced XMSS depth to 10 increased key generation to **2.793 s**.
+The SLH-DSA top tree has the same height in both configurations.
+
+Download the one-page report as a [PNG](tests/prime-benchmark-2026-12-18/passport-prime-shrincs-benchmark.png)
+or [PDF](tests/prime-benchmark-2026-12-18/passport-prime-shrincs-benchmark.pdf).
+
+| Mean per operation or size per key | [Depth 8](tests/prime-benchmark-2026-12-18/depth-8.png) | [Depth 10](tests/prime-benchmark-2026-12-18/depth-10.png) |
+| --- | ---: | ---: |
+| Key generation including both trees and seed | 1,452.6 ms | 2,792.8 ms |
+| XMSS signing without tree cache | 447.8 ms | 1,789.1 ms |
+| XMSS signing with full tree | 2.6 ms | 2.6 ms |
+| SLH-DSA signing without tree cache | 5,603.5 ms | 5,600.6 ms |
+| SLH-DSA signing with top tree | 4,652.5 ms | 4,656.2 ms |
+| Encoded public tree cache | 24,686 B | 49,262 B |
+
+Each column averages three [full benchmark](README.md#full-benchmark) runs
+with separate temporary keys. All 24 signatures verified. The [device
+log means](tests/prime-benchmark-2026-12-18/means.csv) include verification
+and tree generation in microseconds. The ARM NEON build used scratch
+clearing with optional fault checks and partial subtree caching disabled.
+Signing excludes verification, storage and progress updates. The original
+saved key ID, next XMSS index and high-water mark were unchanged. Both
+counters were 13 before and after testing.
+
+The installed manifest matched the signed release package. The measured build
+predates the standalone repository's lint fixes and had app hash
+`7edb0c1571e468cd1645e778ca44354e468e7d56bcdbe07f0cdb8bd2b2bbd01d`.
+
 ## Passport Prime, clearing between signing stages, 2026-12-15
 
 Deferring scratch cleanup to major stages saved **18.021 ms (0.39%)**

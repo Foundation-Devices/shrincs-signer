@@ -10,6 +10,7 @@
     feature(stdarch_arm_neon_intrinsics)
 )]
 
+mod benchmark;
 mod model;
 mod shrincs;
 mod theme;
@@ -47,10 +48,42 @@ struct Controller {
     session: Option<Session>,
     transaction: Option<Transaction>,
     result: Option<SignResult>,
+    report: Option<benchmark::Report>,
     last_xmss: Option<u64>,
     last_slh: Option<u64>,
     busy: bool,
     storage_blocked: bool,
+}
+
+fn random_seed(seed: &mut [u8]) -> Result<(), String> {
+    getrandom::getrandom(seed).map_err(|e| format!("Random seed generation failed: {e}"))
+}
+
+fn milliseconds(us: u64) -> slint::SharedString {
+    format!("{:.1} ms", us as f64 / 1_000.0).into()
+}
+
+fn path_metrics(path: &benchmark::PathStats) -> PathMetrics {
+    PathMetrics {
+        uncached: milliseconds(path.uncached_us),
+        cached: milliseconds(path.cached_us),
+        verify: milliseconds(path.verify_us),
+        bytes: format!("{} B", path.signature_bytes).into(),
+    }
+}
+
+fn benchmark_report(report: &benchmark::Report) -> BenchmarkReport {
+    BenchmarkReport {
+        depth: report.depth.into(),
+        rounds: report.rounds as i32,
+        keygen: milliseconds(report.keygen.total_us),
+        seed: milliseconds(report.keygen.seed_us),
+        xmss_tree: milliseconds(report.keygen.xmss_us),
+        slh_tree: milliseconds(report.keygen.slh_us),
+        cache_size: format!("{} B", report.cache_bytes).into(),
+        xmss: path_metrics(&report.xmss),
+        slh: path_metrics(&report.slh),
+    }
 }
 
 fn backend_label() -> &'static str {
@@ -75,6 +108,18 @@ fn backend_label() -> &'static str {
 
 fn sync_ui(ui: &AppWindow, controller: &Controller) {
     let state = ui.global::<AppState>();
+    state.set_platform(if cfg!(target_os = "xous") {
+        "Passport Prime".into()
+    } else {
+        "Simulator".into()
+    });
+    state.set_report(
+        controller
+            .report
+            .as_ref()
+            .map(benchmark_report)
+            .unwrap_or_default(),
+    );
     state.set_has_key(controller.session.is_some());
     state.set_has_transaction(controller.transaction.is_some());
     state.set_capacity(model::CAPACITY as i32);
@@ -187,16 +232,14 @@ fn sync_ui(ui: &AppWindow, controller: &Controller) {
     }
 }
 
-fn queue_progress(ui: &slint::Weak<AppWindow>, completed: u32, total: u32) {
+fn queue_progress(ui: &slint::Weak<AppWindow>, completed: u32, total: u32, detail: String) {
     let weak = ui.clone();
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(ui) = weak.upgrade() {
             let state = ui.global::<AppState>();
             state.set_progress(completed as i32);
             state.set_progress_total(total as i32);
-            state.set_busy_detail(
-                format!("Signed and verified {completed} of {total} inputs").into(),
-            );
+            state.set_busy_detail(detail.into());
         }
     });
 }
@@ -244,7 +287,7 @@ fn run_job(
             match outcome {
                 Ok(page) => state.set_page(page),
                 Err(error) => {
-                    if guard.session.is_none() {
+                    if guard.session.is_none() && state.get_page() != 6 {
                         state.set_page(0);
                     } else if state.get_page() == 0 {
                         state.set_page(1);
@@ -276,9 +319,7 @@ fn app_main(cx: AppContext, ui: AppWindow) {
                     return Err("Existing state could not be read safely. Use Reset from the menu before creating a new key.".into());
                 }
                 if controller.session.is_some() { return Ok(1); }
-                match model::generate_session(store, |seed| {
-                    getrandom::getrandom(seed).map_err(|e| format!("Random seed generation failed: {e}"))
-                }) {
+                match model::generate_session(store, random_seed) {
                     Ok(session) => {
                         controller.session = Some(session);
                         controller.transaction = None;
@@ -302,6 +343,42 @@ fn app_main(cx: AppContext, ui: AppWindow) {
                     }
                 }
             });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let controller = controller.clone();
+        let filesystem = filesystem.clone();
+        ui.global::<Callbacks>().on_run_benchmark(move |depth, rounds| {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.global::<AppState>().get_busy() { return; }
+            run_job(
+                &ui, controller.clone(), filesystem.clone(),
+                "Running benchmark", "Preparing a temporary key",
+                move |controller, _, weak| {
+                    let depth = u8::try_from(depth).map_err(|_| "Invalid tree depth.")?;
+                    let rounds = u32::try_from(rounds).map_err(|_| "Invalid run count.")?;
+                    let report = benchmark::run(depth, rounds, random_seed, |done, total, stage| {
+                        queue_progress(weak, done, total, stage.to_owned());
+                        // Give the progress redraw and USB input a frame before
+                        // starting the next timer, especially for short XMSS calls.
+                        if done < total {
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                    })?;
+                    // Public timings and sizes only. All times are means in microseconds.
+                    log::info!("SHRINCS_KEYGEN,depth={depth},runs={rounds},seed_us={},xmss_us={},slh_us={},total_us={},cache_bytes={},backend={}",
+                        report.keygen.seed_us, report.keygen.xmss_us, report.keygen.slh_us,
+                        report.keygen.total_us, report.cache_bytes, backend_label());
+                    for (name, path) in [("XMSS", &report.xmss), ("SLH-DSA", &report.slh)] {
+                        log::info!("SHRINCS_COMPARE,depth={depth},runs={rounds},path={name},uncached_us={},cached_us={},verify_us={},bytes={}",
+                            path.uncached_us, path.cached_us, path.verify_us, path.signature_bytes);
+                    }
+                    controller.report = Some(report);
+                    Ok(7)
+                },
+            );
         });
     }
 
@@ -354,8 +431,10 @@ fn app_main(cx: AppContext, ui: AppWindow) {
                 if controller.storage_blocked { return Err("Storage is unavailable. Reopen the app or Reset to continue.".into()); }
                 let session = controller.session.as_mut().ok_or("Create a key first.")?;
                 let transaction = controller.transaction.as_ref().ok_or("Create a transaction first.")?;
-                queue_progress(weak, 0, transaction.input_count);
-                let result = model::sign_transaction(session, store, transaction, algorithm, |completed, total| queue_progress(weak, completed, total))?;
+                let progress = |done, total| queue_progress(weak, done, total,
+                    format!("Signed and verified {done} of {total} inputs"));
+                progress(0, transaction.input_count);
+                let result = model::sign_transaction(session, store, transaction, algorithm, progress)?;
                 // The log carries only public benchmark metrics, never key bytes.
                 log::info!("SHRINCS_BENCH,path={},inputs={},sign_us={},verify_us={},persist_us={},total_us={},bytes={},backend={}",
                     algorithm.label(), result.input_count, result.signing_us, result.verification_us,
@@ -452,6 +531,7 @@ fn app_main(cx: AppContext, ui: AppWindow) {
                 move |controller, store, _| {
                     let result = model::reset(store);
                     controller.session = None;
+                    controller.report = None;
                     controller.transaction = None;
                     controller.result = None;
                     controller.last_xmss = None;

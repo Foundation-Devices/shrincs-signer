@@ -3,9 +3,9 @@
 
 import { Theme, UISize, Images, ControlSize, ButtonVariant, ButtonState } from "@ui/theme.slint";
 import { Button } from "@ui/button.slint";
-import { AppState, Callbacks } from "callbacks.slint";
+import { AppState, Callbacks, BenchmarkReport, PathMetrics } from "callbacks.slint";
 
-export { AppState, Callbacks, Theme, Images, ControlSize, ButtonVariant, ButtonState }
+export { AppState, Callbacks, BenchmarkReport, PathMetrics, Theme, Images, ControlSize, ButtonVariant, ButtonState }
 
 global BenchColors {
     out property <color> background: Theme.palette-background;
@@ -93,6 +93,88 @@ component Panel inherits Rectangle {
     vertical-stretch: 0;
 }
 
+component ComparisonRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> xmss;
+    in property <string> slh;
+    in property <bool> prominent;
+    in property <bool> caption;
+    height: root.caption ? 16px : 29px;
+    vertical-stretch: 0;
+    Label { text: root.label; width: 144px; vertical-alignment: center; }
+    for value in [root.xmss, root.slh]: Text {
+        text: value;
+        color: root.caption ? BenchColors.muted : root.prominent ? BenchColors.accent : BenchColors.foreground;
+        font-family: Theme.font-primary;
+        font-size: root.caption ? 14px : 18px;
+        font-weight: root.caption ? 400 : 600;
+        horizontal-stretch: 1;
+        preferred-width: 0px;
+        min-width: 0px;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+}
+
+component ComparisonResults inherits VerticalLayout {
+    in property <BenchmarkReport> report;
+    spacing: 12px;
+    VerticalLayout {
+        spacing: 4px;
+        Heading { text: AppState.platform; }
+        Label {
+            text: "Balanced XMSS · Depth " + root.report.depth + " · "
+                + (root.report.rounds == 1 ? "Single run" : "Mean of " + root.report.rounds + " runs");
+        }
+    }
+    Panel {
+        height: 178px;
+        background: BenchColors.accent-surface;
+        border-width: 0px;
+        VerticalLayout {
+            padding: 18px; spacing: 5px;
+            HorizontalLayout {
+                height: 34px;
+                Label { text: "Key generation"; font-size: 20px; color: BenchColors.foreground; vertical-alignment: center; }
+                Text {
+                    text: root.report.keygen;
+                    font-family: Theme.font-primary;
+                    font-size: 25px; font-weight: 650;
+                    color: BenchColors.accent;
+                    horizontal-alignment: right; vertical-alignment: center;
+                }
+            }
+            MetricRow { label: "Random seed"; value: root.report.seed; }
+            MetricRow { label: "XMSS tree"; value: root.report.xmss-tree; }
+            MetricRow { label: "SLH-DSA top tree"; value: root.report.slh-tree; }
+        }
+    }
+    Panel {
+        height: 254px;
+        VerticalLayout {
+            padding: 18px; spacing: 4px;
+            VerticalLayout {
+                ComparisonRow { label: "Per signature"; xmss: "XMSS"; slh: "SLH-DSA"; }
+                ComparisonRow { xmss: "Stateful"; slh: "Stateless"; caption: true; }
+            }
+            Divider { }
+            ComparisonRow { label: "Sign, no cache"; xmss: root.report.xmss.uncached; slh: root.report.slh.uncached; }
+            ComparisonRow { label: "Sign, cached"; xmss: root.report.xmss.cached; slh: root.report.slh.cached; prominent: true; }
+            ComparisonRow { label: "Verify"; xmss: root.report.xmss.verify; slh: root.report.slh.verify; }
+            ComparisonRow { label: "Signature size"; xmss: root.report.xmss.bytes; slh: root.report.slh.bytes; }
+            ComparisonRow { label: "Cached nodes"; xmss: "Full tree"; slh: "Top tree"; }
+        }
+    }
+    VerticalLayout {
+        spacing: 5px;
+        HorizontalLayout {
+            Label { text: (root.report.rounds * 4) + " signatures verified"; color: BenchColors.success; }
+            Label { text: "Tree cache  " + root.report.cache-size; horizontal-alignment: right; }
+        }
+        Label { text: AppState.backend; font-size: 15px; }
+    }
+}
+
 export component AppWindow inherits Window {
     title: "SHRINCS Bench";
     preferred-width: UISize.screen-width;
@@ -101,6 +183,8 @@ export component AppWindow inherits Window {
 
     property <bool> menu-open: false;
     property <int> menu-return-page: 1;
+    property <int> benchmark-depth: 8;
+    property <int> benchmark-rounds: 3;
     property <int> confirmation: 0; // 1 reset, 2 state reuse.
     property <int> pending-index: 0;
     property <int> displayed-page: AppState.page;
@@ -109,7 +193,9 @@ export component AppWindow inherits Window {
     callback go-back();
     go-back => {
         if (!AppState.busy) {
-            if (AppState.page == 4 || AppState.page == 5) {
+            if (AppState.page == 7) {
+                AppState.page = 6;
+            } else if (AppState.page >= 4) {
                 AppState.page = root.menu-return-page;
             } else {
                 Callbacks.back();
@@ -139,7 +225,7 @@ export component AppWindow inherits Window {
                 width: parent.width - (AppState.page >= 2 ? 120px : 60px);
                 spacing: 2px;
                 Text {
-                    text: "SHRINCS";
+                    text: AppState.page == 7 ? "SHRINCS-BIP" : "SHRINCS";
                     color: BenchColors.foreground;
                     font-family: Theme.font-primary;
                     font-size: 22px;
@@ -265,7 +351,7 @@ export component AppWindow inherits Window {
                         height: 126px;
                         VerticalLayout {
                             padding: 18px; spacing: 8px;
-                            MetricRow { label: "Key generated"; value: AppState.keygen-total; prominent: true; }
+                            MetricRow { label: "Key generation"; value: AppState.keygen-total; prominent: true; }
                             MetricRow { label: "Next XMSS state"; value: AppState.next-index + " / " + AppState.capacity; }
                             MetricRow { label: "Cached tree data"; value: AppState.cache-size; }
                         }
@@ -354,9 +440,10 @@ export component AppWindow inherits Window {
                         }
                     }
                     Panel {
-                        height: 210px;
+                        height: 246px;
                         VerticalLayout {
                             padding: 18px; spacing: 6px;
+                            MetricRow { label: "Saved key generation"; value: AppState.keygen-total; }
                             MetricRow { label: "Signature bytes"; value: AppState.result-bytes; }
                             MetricRow { label: "Verification"; value: AppState.result-verify; }
                             MetricRow { label: "State & file writes"; value: AppState.result-persist; }
@@ -366,7 +453,7 @@ export component AppWindow inherits Window {
                         }
                     }
                     Label { text: AppState.result-detail; color: BenchColors.success; font-size: 17px; }
-                    Label { text: "Signing time excludes verification and file writes."; font-size: 14px; }
+                    Label { text: "Both totals exclude key generation. Signing excludes verification and file writes."; font-size: 14px; }
                 }
 
                 if AppState.page == 4: VerticalLayout {
@@ -458,6 +545,45 @@ export component AppWindow inherits Window {
                     Label { text: AppState.backend; font-size: 17px; color: BenchColors.accent; }
                     Label { text: "The key and signing state stay in this app's private storage. SHRINCS uses its own SLH-DSA parameter set."; font-size: 16px; }
                 }
+
+                if AppState.page == 6: VerticalLayout {
+                    spacing: 18px;
+                    Heading { text: "Full benchmark"; }
+                    Label { text: "Measure key generation, then sign and verify with XMSS and SLH-DSA, with and without the tree cache."; font-size: 18px; }
+                    Panel {
+                        height: 162px;
+                        VerticalLayout {
+                            padding: 18px; spacing: 12px;
+                            Label { text: "BALANCED XMSS TREE"; font-size: 13px; }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                for depth in [8, 10]: SmallButton {
+                                    text: "Depth " + depth;
+                                    variant: root.benchmark-depth == depth ? ButtonVariant.primary : ButtonVariant.secondary;
+                                    clicked => { root.benchmark-depth = depth; }
+                                }
+                            }
+                            Label {
+                                text: root.benchmark-depth == 8 ? "256 states · App default" : "1,024 states · Jade Plus balanced depth";
+                                font-size: 16px;
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        for runs in [1, 3]: SmallButton {
+                            text: runs == 1 ? "Single run" : "3-run average";
+                            variant: root.benchmark-rounds == runs ? ButtonVariant.primary : ButtonVariant.secondary;
+                            clicked => { root.benchmark-rounds = runs; }
+                        }
+                    }
+                    Label { text: "Each run uses a new temporary key. Your saved key and XMSS index stay unchanged."; }
+                    if AppState.report.rounds > 0: SmallButton {
+                        text: "View last report";
+                        clicked => { AppState.page = 7; }
+                    }
+                }
+                if AppState.page == 7: ComparisonResults { report: AppState.report; }
             }
         }
 
@@ -489,6 +615,19 @@ export component AppWindow inherits Window {
             variant: ButtonVariant.secondary;
             clicked => { AppState.page = root.menu-return-page; }
         }
+        if AppState.page == 6: BenchButton {
+            text: "Run benchmark";
+            clicked => { Callbacks.run-benchmark(root.benchmark-depth, root.benchmark-rounds); }
+        }
+        if AppState.page == 7: HorizontalLayout {
+            spacing: 10px;
+            BenchButton {
+                text: "New test";
+                variant: ButtonVariant.secondary;
+                clicked => { AppState.page = 6; }
+            }
+            BenchButton { text: "Done"; clicked => { AppState.page = root.menu-return-page; } }
+        }
         if AppState.page == 0 || AppState.page == 2: Label {
             text: "SHRINCS draft · Synthetic transactions";
             font-size: 12px;
@@ -512,6 +651,14 @@ export component AppWindow inherits Window {
             border-color: BenchColors.border;
             menu-layout := VerticalLayout {
                 padding: 12px; spacing: 8px;
+                BenchButton {
+                    text: "Full benchmark";
+                    clicked => {
+                        root.menu-open = false;
+                        if (AppState.page < 4) { root.menu-return-page = AppState.page; }
+                        AppState.page = 6;
+                    }
+                }
                 if AppState.has-key: BenchButton {
                     text: "Set XMSS index";
                     variant: ButtonVariant.secondary;
@@ -616,7 +763,7 @@ export component AppWindow inherits Window {
             border-color: BenchColors.border;
             busy-layout := VerticalLayout {
                 padding: 26px; spacing: 18px;
-                Label { text: "MEASURING ON PASSPORT"; font-size: 12px; color: BenchColors.accent; }
+                Label { text: AppState.platform; font-size: 12px; color: BenchColors.accent; }
                 Heading { text: AppState.busy-title; font-size: 29px; }
                 Label { text: AppState.busy-detail; font-size: 18px; }
                 if AppState.progress-total > 0: Rectangle {

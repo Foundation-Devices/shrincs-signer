@@ -31,11 +31,17 @@ For local development use Lean and Lake 4.36.0, Rust, Clang with ARM support, Gi
 
 ```sh
 mkdir -p target/formal
-clang --target=armv7a-none-eabi -mthumb -mfpu=neon -c src/sha256x4.S -o target/formal/kernel.o
+# Use the system compiler even when Lean's bin directory comes first on PATH.
+export CLANG="${CLANG:-/usr/bin/clang}"
+"$CLANG" --target=armv7a-none-eabi -mthumb -mfpu=neon -c src/sha256x4.S -o target/formal/kernel.o
 python3 tools/check_rust_proofs.py
 python3 tools/check_arm_proofs.py target/formal/kernel.o
 python3 tools/test_proof_checks.py
 shasum -a 256 -c proofs/reviewed.sha256
+for suite in model_harness model_integration; do
+  rustc --edition=2021 --test -O "tests/$suite.rs" -o "target/formal/$suite"
+  "target/formal/$suite"
+done
 (cd proofs && lake build Shrincs Checks equiv Passport cavp)
 (cd proofs/.lake/packages/fips-pub-180-4 && .lake/build/bin/cavp --alg=SHA256)
 python3 tools/check_sha256.py

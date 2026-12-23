@@ -14,20 +14,16 @@ produce a transaction suitable for broadcast.
 - Starting implementation: Foundation's [SHRINCS Signer prototype](https://github.com/Foundation-Devices/pq-keyos-apps/tree/774ab61544d582343b4768ee857733893d089135),
   with new SIMD hashing, caches, state handling, benchmark controller and UI.
 
-This is a standalone SDK application under `sdk/examples/shrincs-signer`. It has
-its own Cargo workspace, app ID and app-private data. It does not need an entry
+This standalone SDK application has its own Cargo workspace, app ID and
+app-private data. It does not need an entry
 in the firmware's application list or the monorepo's Cargo workspace members.
 
 ## Build in your checkout
 
-Apply the accompanying patch from the root of your **existing** `dev-v1.5.0`
-checkout. Alternatively, copy this directory to `sdk/examples/shrincs-signer`.
-The patch adds that directory and does not modify existing firmware files.
-
-Use your SDK development shell and an SDK bundle built from the target branch:
+Run these commands from the root of this repository in a Foundation SDK
+development shell with support for KeyOS 1.5.0.
 
 ```sh
-cd ~/foundation/KeyOS-dev/dev-v1.5.0/sdk/examples/shrincs-signer
 foundation doctor
 foundation preview ui/app.slint --auto-reload
 foundation sim
@@ -54,16 +50,46 @@ the checkout's `sdk/AGENTS.md` and `sdk/docs/foundation-cli.md` for that workflo
 3. **Sign** offers SLH-DSA first and XMSS as a comparison. Both operate on the
    same transaction until you go back. Every click computes new signatures,
    even when the deterministic SLH-DSA output matches an earlier run.
-4. **Results** show total cryptographic signing time, average per input, signature
-   bytes, verification time, state-write time and complete operation time.
+4. **Results** show the saved key's original generation time, total cryptographic
+   signing time, average per input, signature bytes, verification time,
+   state-write time and complete operation time. Both totals exclude key generation.
    Every signature must verify before the app accepts the result.
 5. **OK** returns to the same signing screen. The top-left back arrow returns to
    transaction creation without generating a new key.
 
-The top-right menu contains **Key & timings**, **Set XMSS index** and **Reset**.
+The top-right menu contains **Full benchmark**, **Key & timings**, **Set XMSS index** and **Reset app**.
 Reset erases the key, state and public cache, clears the current transaction and
 results, and returns to seed creation. Reopening the app normally loads its
 saved key and starts at transaction creation.
+
+## Full benchmark
+
+Open **⋮ → Full benchmark**, choose a balanced XMSS depth and a run count,
+then tap **Run benchmark**. The report fits in one screenshot. **View last
+report** reopens the most recent successful result until the app closes or resets.
+
+- **Depth 8** uses the app's normal 256-state tree. **Depth 10** uses the
+  1,024-state tree size in the [Jade Plus balanced SHRINCS-BIP results](https://blog.blockstream.com/making-hash-based-signatures-up-to-361x-faster-on-hardware-wallets).
+- Each run generates one temporary key in memory. It signs the same 32-byte
+  message (`00` through `1f`) with empty context on both paths, first without
+  the tree cache and then with it. XMSS uses distinct leaves 0 and 1. The
+  test discards all signatures and clears the temporary secret. It works
+  before setup and leaves the saved key, counter and transaction untouched.
+- The report shows milliseconds per operation, averaged over the selected
+  runs. Verification averages both signatures per path per run. Every
+  signature must verify. Cache size is the encoded size of both public
+  trees together, including the header and MAC. The test writes no files.
+- **Sign, cached** reuses the full XMSS tree or the SLH-DSA top tree built
+  during key generation. **Sign, no cache** recomputes the required public
+  nodes. Both use the same SHA-256 backend and prefix optimizations. Each
+  temporary key signs just once with cached SLH-DSA, so even a build with
+  `partial-cache` enabled cannot reuse learned lower-layer roots here.
+- The app logs `SHRINCS_KEYGEN` and two `SHRINCS_COMPARE` lines per
+  completed report. Timing fields are means in microseconds. The brief
+  pauses for UI updates between measurements are outside the timers.
+- Passport times the signing calls on-device. [Jade's test](https://github.com/DmitriiKJ/Jade/blob/6e334caaed9d0fa5177aed60881fbdacde7a9081/test_shrincs_bip.py#L39-L46)
+  times the device request from the host. Cache layouts and stateful WOTS+C
+  padding also differ. Treat cross-device comparisons as approximate.
 
 ## What is timed
 
@@ -148,6 +174,7 @@ reuse every tree.
 
 The roots occupy 256 bytes per populated tree, up to 128 KiB plus checksums,
 slots and allocation overhead. They disappear when the signer closes.
+Only the original stateful tree and stateless top tree survive a restart.
 No changes to AppData or key creation are required. The feature is off by
 default and can be combined with `fault-checks`.
 

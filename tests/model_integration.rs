@@ -4,14 +4,18 @@
 
 #![allow(dead_code)]
 #![cfg_attr(
-    all(target_arch = "arm", target_feature = "neon", not(feature = "force-scalar")),
+    all(
+        target_arch = "arm",
+        target_feature = "neon",
+        not(feature = "force-scalar")
+    ),
     feature(stdarch_arm_neon_intrinsics)
 )]
 
-#[path = "../src/shrincs.rs"]
-mod shrincs;
 #[path = "../src/model.rs"]
 mod model;
+#[path = "../src/shrincs.rs"]
+mod shrincs;
 
 #[cfg(test)]
 mod integration {
@@ -49,7 +53,9 @@ mod integration {
             if name == STATE_FILE && matches!(self.failure.get(), Failure::BeforeStateCommit) {
                 return Err("injected failure before commit".into());
             }
-            self.files.borrow_mut().insert(name.to_owned(), bytes.to_vec());
+            self.files
+                .borrow_mut()
+                .insert(name.to_owned(), bytes.to_vec());
             if name == STATE_FILE && matches!(self.failure.get(), Failure::AfterStateCommit) {
                 return Err("injected failure after commit".into());
             }
@@ -65,7 +71,11 @@ mod integration {
     }
 
     fn create(store: &TestStore, byte: u8) -> model::Session {
-        model::generate_session(store, |seed| { seed.fill(byte); Ok(()) }).unwrap()
+        model::generate_session(store, |seed| {
+            seed.fill(byte);
+            Ok(())
+        })
+        .unwrap()
     }
 
     fn stored_record(store: &TestStore) -> KeyRecord {
@@ -79,39 +89,71 @@ mod integration {
         let tx = Transaction::new(3, [9; 32], &session.record.public).unwrap();
         store.writes.borrow_mut().clear();
         let mut completions = Vec::new();
-        let result = model::sign_transaction(&mut session, &store, &tx, Algorithm::Xmss, |done, total| {
-            // Even the first completed signature requires the whole range to
-            // have reached persistent storage already.
-            assert_eq!(stored_record(&store).next_index, 3);
-            assert_eq!(stored_record(&store).high_water, 3);
-            completions.push((done, total));
-        }).unwrap();
+        let result =
+            model::sign_transaction(&mut session, &store, &tx, Algorithm::Xmss, |done, total| {
+                // Even the first completed signature requires the whole range to
+                // have reached persistent storage already.
+                assert_eq!(stored_record(&store).next_index, 3);
+                assert_eq!(stored_record(&store).high_water, 3);
+                completions.push((done, total));
+            })
+            .unwrap();
         assert_eq!(result.input_count, 3);
         assert_eq!(result.first_index, Some(0));
         assert_eq!(result.signatures.len(), 3);
         assert_eq!(completions, vec![(1, 3), (2, 3), (3, 3)]);
         assert_eq!(&*store.writes.borrow(), &[STATE_FILE]);
         for i in 0..3 {
-            assert!(shrincs::shrincs_verify(&tx.digests[i], &result.signatures[i], model::CONTEXT, &session.record.public));
-            assert!(!shrincs::shrincs_verify(&tx.digests[(i + 1) % 3], &result.signatures[i], model::CONTEXT, &session.record.public));
+            assert!(shrincs::shrincs_verify(
+                &tx.digests[i],
+                &result.signatures[i],
+                model::CONTEXT,
+                &session.record.public
+            ));
+            assert!(!shrincs::shrincs_verify(
+                &tx.digests[(i + 1) % 3],
+                &result.signatures[i],
+                model::CONTEXT,
+                &session.record.public
+            ));
         }
         drop(session);
         let mut reopened = model::load_session(&store).unwrap().unwrap();
         assert_eq!(reopened.record.next_index, 3);
         let short_tx = Transaction::new(2, [4; 32], &reopened.record.public).unwrap();
         store.writes.borrow_mut().clear();
-        let sl = model::sign_transaction(&mut reopened, &store, &short_tx, Algorithm::SlhDsa, |_, _| {}).unwrap();
+        let sl = model::sign_transaction(
+            &mut reopened,
+            &store,
+            &short_tx,
+            Algorithm::SlhDsa,
+            |_, _| {},
+        )
+        .unwrap();
         #[cfg(feature = "partial-cache")]
         {
-            assert_eq!(sl.subtree_hits + reopened.cache().unwrap().cached_subtrees(), short_tx.input_count);
-            let again = model::sign_transaction(&mut reopened, &store, &short_tx, Algorithm::SlhDsa, |_, _| {}).unwrap();
+            assert_eq!(
+                sl.subtree_hits + reopened.cache().unwrap().cached_subtrees(),
+                short_tx.input_count
+            );
+            let again = model::sign_transaction(
+                &mut reopened,
+                &store,
+                &short_tx,
+                Algorithm::SlhDsa,
+                |_, _| {},
+            )
+            .unwrap();
             assert_eq!(again.subtree_hits, short_tx.input_count);
             assert_eq!(again.signatures, sl.signatures);
             let reloaded = model::load_session(&store).unwrap().unwrap();
             assert_eq!(reloaded.cache().unwrap().cached_subtrees(), 0);
         }
         assert_eq!(sl.signatures.len(), 2);
-        assert!(sl.signatures.iter().all(|signature| signature.len() == 5777));
+        assert!(sl
+            .signatures
+            .iter()
+            .all(|signature| signature.len() == 5777));
         assert_eq!(sl.first_index, None);
         assert_eq!(reopened.record.next_index, 3);
         assert!(store.writes.borrow().is_empty());
@@ -124,20 +166,30 @@ mod integration {
         let tx = Transaction::new(2, [8; 32], &session.record.public).unwrap();
         let progress = Cell::new(0);
         store.failure.set(Failure::BeforeStateCommit);
-        assert!(model::sign_transaction(&mut session, &store, &tx, Algorithm::Xmss, |_, _| progress.set(progress.get() + 1)).is_err());
+        assert!(
+            model::sign_transaction(&mut session, &store, &tx, Algorithm::Xmss, |_, _| progress
+                .set(progress.get() + 1))
+            .is_err()
+        );
         assert_eq!(progress.get(), 0);
         assert_eq!(session.record.next_index, 2); // Conservatively burnt in RAM.
         assert_eq!(stored_record(&store).next_index, 0); // No signature used it.
 
         store.failure.set(Failure::AfterStateCommit);
-        assert!(model::sign_transaction(&mut session, &store, &tx, Algorithm::Xmss, |_, _| progress.set(progress.get() + 1)).is_err());
+        assert!(
+            model::sign_transaction(&mut session, &store, &tx, Algorithm::Xmss, |_, _| progress
+                .set(progress.get() + 1))
+            .is_err()
+        );
         assert_eq!(progress.get(), 0);
         assert_eq!(session.record.next_index, 4);
         assert_eq!(stored_record(&store).next_index, 4);
         store.failure.set(Failure::None);
         drop(session);
         let mut reopened = model::load_session(&store).unwrap().unwrap();
-        let result = model::sign_transaction(&mut reopened, &store, &tx, Algorithm::Xmss, |_, _| {}).unwrap();
+        let result =
+            model::sign_transaction(&mut reopened, &store, &tx, Algorithm::Xmss, |_, _| {})
+                .unwrap();
         assert_eq!(result.first_index, Some(4));
         assert_eq!(stored_record(&store).next_index, 6);
     }
@@ -159,12 +211,19 @@ mod integration {
         let tx = Transaction::new(2, [1; 32], &public).unwrap();
         store.writes.borrow_mut().clear();
         let mut completed = 0;
-        assert!(model::sign_transaction(&mut reopened, &store, &tx, Algorithm::Xmss, |_, _| completed += 1).is_err());
+        assert!(
+            model::sign_transaction(&mut reopened, &store, &tx, Algorithm::Xmss, |_, _| {
+                completed += 1
+            })
+            .is_err()
+        );
         assert_eq!(completed, 0);
         assert_eq!(reopened.record.next_index, 255);
         assert!(store.writes.borrow().is_empty());
         reopened.record.set_index(&store, 1).unwrap();
-        let reused = model::sign_transaction(&mut reopened, &store, &tx, Algorithm::Xmss, |_, _| {}).unwrap();
+        let reused =
+            model::sign_transaction(&mut reopened, &store, &tx, Algorithm::Xmss, |_, _| {})
+                .unwrap();
         assert!(reused.reused_state);
         assert_eq!(reused.first_index, Some(1));
         assert_eq!(stored_record(&store).high_water, 255);
@@ -179,7 +238,8 @@ mod integration {
         let tx = Transaction::new(1, [4; 32], &session.record.public).unwrap();
         #[cfg(feature = "partial-cache")]
         {
-            model::sign_transaction(&mut session, &store, &tx, Algorithm::SlhDsa, |_, _| {}).unwrap();
+            model::sign_transaction(&mut session, &store, &tx, Algorithm::SlhDsa, |_, _| {})
+                .unwrap();
             assert_eq!(session.cache().unwrap().cached_subtrees(), 1);
         }
         let old = store.read(CACHE_FILE).unwrap().unwrap();
@@ -191,7 +251,10 @@ mod integration {
         });
         assert!(result.is_err());
         assert!(session.cache().is_none());
-        assert_eq!((session.record.next_index, session.record.high_water), (13, 84));
+        assert_eq!(
+            (session.record.next_index, session.record.high_water),
+            (13, 84)
+        );
         assert!(store.writes.borrow().is_empty());
 
         // Simulate restoring the changed key with the previous cache file.
@@ -251,7 +314,11 @@ mod integration {
     fn orphaned_and_legacy_caches_are_evicted_without_changing_state() {
         let store = TestStore::default();
         store.failure.set(Failure::BeforeStateCommit);
-        assert!(model::generate_session(&store, |s| { s.fill(5); Ok(()) }).is_err());
+        assert!(model::generate_session(&store, |s| {
+            s.fill(5);
+            Ok(())
+        })
+        .is_err());
         store.failure.set(Failure::None);
         assert!(store.read(CACHE_FILE).unwrap().is_some());
         assert!(model::load_session(&store).unwrap().is_none());
@@ -275,12 +342,20 @@ mod integration {
     #[test]
     fn rng_failure_uncertain_creation_and_reset_recovery() {
         let store = TestStore::default();
-        assert!(model::generate_session(&store, |seed| { seed.fill(0x42); Err("TRNG unavailable".into()) }).is_err());
+        assert!(model::generate_session(&store, |seed| {
+            seed.fill(0x42);
+            Err("TRNG unavailable".into())
+        })
+        .is_err());
         assert!(store.files.borrow().is_empty());
         assert!(store.writes.borrow().is_empty());
 
         store.failure.set(Failure::AfterStateCommit);
-        assert!(model::generate_session(&store, |seed| { seed.fill(0x52); Ok(()) }).is_err());
+        assert!(model::generate_session(&store, |seed| {
+            seed.fill(0x52);
+            Ok(())
+        })
+        .is_err());
         store.failure.set(Failure::None);
         let recovered = model::load_session(&store).unwrap().unwrap();
         let old_public = recovered.record.public;

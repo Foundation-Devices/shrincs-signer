@@ -143,8 +143,8 @@ class Parser:
 
     def load(self):
         self.need("#[inline(always)] fn sha256_compress(state:&mut [u32;8],block:&[u8;64]) {"
-                  "let mut w=[0u32;64]; for i in 0..16 { let j=i*4;"
-                  "w[i]=u32::from_be_bytes([")
+                  "let mut w=[0u32;64]; for (i,word) in w[..16].iter_mut().enumerate() { let j=i*4;"
+                  "*word=u32::from_be_bytes([")
         reads = []
         for i in range(4):
             if i:
